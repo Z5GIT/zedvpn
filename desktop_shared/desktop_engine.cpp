@@ -1,0 +1,2981 @@
+// desktop_engine.cpp — see desktop_shared/desktop_engine.h for the contract.
+// Pure C++17, no Flutter headers: both runners link this once.
+#include "desktop_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <cwchar>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <objbase.h>
+#include <shlobj.h>
+#include <wininet.h>
+#include <windows.h>
+#define GETCWD _getcwd
+// v4.39 — the Windows path layer is UTF-8 end-to-end: every path the
+// engine layer builds travels as UTF-8 and converts through
+// MultiByteToWideChar(CP_UTF8) exactly once, at the Win32 boundary.
+#define MKDIR(p) _wmkdir(Utf8ToWide(p).c_str())
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>  // O_RDONLY
+#include <pwd.h>    // v4.40 — getpwnam(SUDO_USER): the autostart lands in the
+                    // desktop session user's config, not root's
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define GETCWD getcwd
+#define MKDIR(p) mkdir(p, 0755)
+extern char** environ;
+#endif
+
+#include <zeptun.h>  // the frozen pin's own header (native/zeptun/include)
+
+#ifdef _WIN32
+#include <tlhelp32.h>     // r32 — the orphaned child-core reaper
+#include "proxy_text.h"   // r32 — PAC/bypass text, routes-file parsing
+#include "windows_net.h"  // r31 — PAC server, bypass relay, TUN metric
+#include "lantern_windows.h"  // r32 — the Lantern sidecar (ShutdownCleanup)
+#endif
+
+namespace zedvpn {
+namespace {
+
+// ---- the zeptun shared library, loaded once per process ----
+struct ZeptunApi {
+  void* handle = nullptr;
+  int (*create_from_toml)(const char*, size_t, Zeptun**) = nullptr;
+  int (*start)(Zeptun*) = nullptr;
+  int (*stop)(Zeptun*) = nullptr;
+  void (*destroy)(Zeptun*) = nullptr;
+  int (*stats)(Zeptun*, ZeptunStats*) = nullptr;
+  const char* (*strerror_)(int) = nullptr;
+  int (*set_log_callback)(zeptun_log_cb, void*, int) = nullptr;
+};
+
+ZeptunApi g_zeptun;
+std::once_flag g_zeptun_once;
+std::string g_zeptun_error;
+
+// v4.40 — the zeptun log bridge. Up to and including r86 the tunnel library
+// logged into a NULL sink (zeptun's log.zig: `sink orelse return`), so the
+// single most diagnostic line of a failed Windows bring-up — wintun.zig's
+// "wintun: cannot open or create adapter … (error N)" — was thrown away and
+// the owner's screen showed only the generic "rc=-5 (device error)". The
+// callback below fwrites every line to stderr, which InstallCoreLogCapture
+// has already dup2'd onto the core log — the lines become visible in the
+// in-app core log AND feed the error augmentation in BringUpZeptun. The last
+// few lines are also kept in a small ring buffer (mutex-guarded) so a failed
+// start can quote the exact wintun/zeptun error in the tunnelStartFailed
+// reason the failure screen shows.
+std::mutex g_zeptun_log_mutex;
+std::deque<std::string> g_zeptun_log_tail;
+
+void ZeptunLogLine(int level, const char* message, size_t len) {
+  if (message == nullptr || len == 0) return;
+  std::string line(message, strnlen(message, len));
+  static const char* kTag[] = {"[zeptun err] ", "[zeptun warn] ",
+                               "[zeptun info] ", "[zeptun debug] ",
+                               "[zeptun trace] "};
+  const char* tag = kTag[(level >= 0 && level <= 4) ? level : 1];
+  {
+    std::lock_guard<std::mutex> lock(g_zeptun_log_mutex);
+    g_zeptun_log_tail.push_back(line);
+    while (g_zeptun_log_tail.size() > 16) g_zeptun_log_tail.pop_front();
+  }
+  // stderr here IS the captured core log (dup2'd before any engine work).
+  fflush(stdout);
+  fprintf(stderr, "%s%s\n", tag, line.c_str());
+  fflush(stderr);
+}
+
+// The last zeptun line that names a bring-up failure (wintun/route/config) —
+// quoted into the start error so the real Windows error code reaches the
+// owner's screen (the strerror of rc=-5 is only "device error").
+std::string LastZeptunFailureLine() {
+  std::lock_guard<std::mutex> lock(g_zeptun_log_mutex);
+  for (auto it = g_zeptun_log_tail.rbegin(); it != g_zeptun_log_tail.rend();
+       ++it) {
+    if (it->rfind("wintun:", 0) == 0 || it->rfind("route:", 0) == 0 ||
+        it->rfind("tun:", 0) == 0 || it->rfind("device:", 0) == 0) {
+      return *it;
+    }
+  }
+  return std::string();
+}
+
+#ifdef _WIN32
+// v4.39 — the UTF-8/W boundary helpers. The v4.36 code used the ANSI
+// entry points (GetModuleFileNameA / SHGetFolderPathA / GetFileAttributesA
+// / fopen) and, at LoadLibrary time, widened with
+// std::wstring(str.begin(), str.end()) — a byte-wise widening that is only
+// correct for pure ASCII. The owner's device test of the r85 Windows
+// bundle hit exactly that: a non-ASCII install path (a Persian user name
+// or extract folder) widens to garbage and LoadLibraryExW reports 126 —
+// ERROR_MOD_NOT_FOUND, "LoadLibrary zeptun.dll failed (126)" — while the
+// very same bundle works under an ASCII path. Every path below is UTF-8
+// in the C++ layer and converts exactly once, here.
+std::wstring Utf8ToWide(const std::string& s) {
+  if (s.empty()) return std::wstring();
+  const int need = MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                                       static_cast<int>(s.size()), nullptr, 0);
+  if (need <= 0) return std::wstring();
+  std::wstring w(static_cast<size_t>(need), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
+                      &w[0], need);
+  return w;
+}
+std::string WideToUtf8(const wchar_t* w, size_t n) {
+  if (w == nullptr || n == 0) return std::string();
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n),
+                                        nullptr, 0, nullptr, nullptr);
+  if (bytes <= 0) return std::string();
+  std::string s(static_cast<size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n), &s[0], bytes,
+                      nullptr, nullptr);
+  return s;
+}
+#endif  // _WIN32
+
+// v4.39 — codepage-safe file helpers for the captured-core-log paths (the
+// filesDir can carry non-ASCII; the ANSI CRT entry points would miss the
+// very files the W layer just created). Linux keeps the POSIX calls.
+std::FILE* FileOpen(const std::string& path, const char* mode) {
+#ifdef _WIN32
+  return _wfopen(Utf8ToWide(path).c_str(), Utf8ToWide(mode).c_str());
+#else
+  return fopen(path.c_str(), mode);
+#endif
+}
+int FileRemove(const std::string& path) {
+#ifdef _WIN32
+  return _wremove(Utf8ToWide(path).c_str());
+#else
+  return remove(path.c_str());
+#endif
+}
+int FileRename(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+  return _wrename(Utf8ToWide(from).c_str(), Utf8ToWide(to).c_str());
+#else
+  return rename(from.c_str(), to.c_str());
+#endif
+}
+
+template <typename Fn>
+Fn Sym(void* lib, const char* name) {
+#ifdef _WIN32
+  return reinterpret_cast<Fn>(reinterpret_cast<void*>(
+      GetProcAddress(reinterpret_cast<HMODULE>(lib), name)));
+#else
+  return reinterpret_cast<Fn>(dlsym(lib, name));
+#endif
+}
+
+void LoadZeptunOnce() {
+  const DesktopPaths& p = Paths();
+#ifdef _WIN32
+  // v4.39 — the wide path comes through the CP_UTF8 boundary (the v4.36
+  // byte-widening broke every non-ASCII install path: LoadLibrary reported
+  // 126 while the DLL sat right beside zedvpn.exe). The absolute path
+  // keeps the load independent of the CWD; APPLICATION_DIR resolves
+  // zeptun.dll's own imports against the bundle first.
+  const std::wstring wide = Utf8ToWide(p.zeptunLib);
+  HMODULE lib = LoadLibraryExW(  // NOLINT: wide string on Windows
+      wide.c_str(), nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+  if (lib == nullptr) {
+    // A second chance with the altered search path — some downlevel
+    // Windows builds mishandle the flag combination on absolute paths;
+    // never a reason to fail silently.
+    lib = LoadLibraryExW(wide.c_str(), nullptr,
+                         LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
+  if (lib == nullptr) {
+    char buf[200];
+    snprintf(buf, sizeof(buf),
+             "LoadLibrary zeptun.dll failed (%lu) at %s — is the DLL "
+             "shipped beside zedvpn.exe?",
+             GetLastError(), p.zeptunLib.c_str());
+    g_zeptun_error = buf;
+    return;
+  }
+  g_zeptun.handle = reinterpret_cast<void*>(lib);
+#else
+  void* lib = dlopen(p.zeptunLib.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (lib == nullptr) {
+    const char* why = dlerror();
+    g_zeptun_error = std::string("dlopen ") + p.zeptunLib + " failed: " +
+                     (why ? why : "?");
+    return;
+  }
+  g_zeptun.handle = lib;
+#endif
+  g_zeptun.create_from_toml = Sym<decltype(g_zeptun.create_from_toml)>(
+      g_zeptun.handle, "zeptun_create_from_toml");
+  g_zeptun.start =
+      Sym<decltype(g_zeptun.start)>(g_zeptun.handle, "zeptun_start");
+  g_zeptun.stop = Sym<decltype(g_zeptun.stop)>(g_zeptun.handle, "zeptun_stop");
+  g_zeptun.destroy =
+      Sym<decltype(g_zeptun.destroy)>(g_zeptun.handle, "zeptun_destroy");
+  g_zeptun.stats =
+      Sym<decltype(g_zeptun.stats)>(g_zeptun.handle, "zeptun_stats");
+  g_zeptun.strerror_ =
+      Sym<decltype(g_zeptun.strerror_)>(g_zeptun.handle, "zeptun_strerror");
+  g_zeptun.set_log_callback =
+      Sym<decltype(g_zeptun.set_log_callback)>(g_zeptun.handle,
+                                               "zeptun_set_log_callback");
+  if (!g_zeptun.create_from_toml || !g_zeptun.start || !g_zeptun.stop ||
+      !g_zeptun.destroy || !g_zeptun.stats || !g_zeptun.strerror_) {
+    g_zeptun_error = "zeptun shared library is missing required symbols";
+    g_zeptun = ZeptunApi{};  // refuse a half-loaded engine
+    return;
+  }
+  // v4.40 — route zeptun's own log into the captured core log (see
+  // ZeptunLogLine). set_log_callback may be absent in an older pin — the
+  // bridge is then simply inactive (the required symbols above already
+  // gated the load).
+  if (g_zeptun.set_log_callback != nullptr) {
+    g_zeptun.set_log_callback(
+        [](void*, int level, const char* msg, size_t len) {
+          ZeptunLogLine(level, msg, len);
+        },
+        nullptr, /*level=*/2 /*err+warn+info*/);
+  }
+}
+
+// ---- the live tunnel state (all guarded by one mutex) ----
+struct TunnelState {
+  Zeptun* engine = nullptr;
+  bool up = false;
+  int port = 0;
+  bool tcpOnly = false;
+  int session = 0;
+  int liveSession = 0;
+  int stopGeneration = 0;
+};
+std::mutex g_tunnel_mutex;
+TunnelState g_tunnel;
+
+int64_t g_core_job = 0;  // 0 = none (see header)
+std::mutex g_core_job_mutex;
+
+#ifndef _WIN32
+// ---- v4.37: the Linux privilege helper client --------------------------------
+// (path helpers MkDirAll/PathExists are declared later in this file —
+// forward-declared here so the client can sit next to the tunnel state)
+bool PathExists(const std::string& p);
+void MkDirAll(const std::string& path);
+
+// ---- v1.0.1: the Flatpak host bridges (system proxy + tunnel helper) ------
+// The Flatpak package (packaging/linux/flatpak) runs this same binary
+// inside the sandbox. Two host boundaries exist and both route through
+// `flatpak-spawn --host` (the manifest grants org.freedesktop.Flatpak):
+//   * the KDE proxy tools are not in the GNOME runtime — the HOST's
+//     kwriteconfig/kreadconfig edit the HOST's kioslaverc as the user;
+//   * pkexec + the companion zedvpn-tunnel-helper live on the HOST —
+//     see EnsureHelperInstalled/StartHelper for the tunnel bridge.
+bool InFlatpakSandbox() { return access("/.flatpak-info", F_OK) == 0; }
+
+// Runs <cmdline> under /bin/sh capturing stdout ("" on failure); stderr
+// is dropped — every caller treats the exit status as the truth.
+std::string RunCapture(const std::string& cmdline, bool* ok) {
+  *ok = false;
+  FILE* p = popen((cmdline + " 2>/dev/null").c_str(), "r");
+  if (p == nullptr) return std::string();
+  std::string out;
+  char buf[512];
+  while (fgets(buf, sizeof(buf), p) != nullptr) out += buf;
+  const int rc = pclose(p);
+  *ok = (rc == 0);
+  return out;
+}
+
+// The state of the pkexec-launched zedvpn-tunnel-helper (one per connect).
+struct HelperState {
+  int sock = -1;             // the live client socket (>= 0 while serving)
+  int tun_fd = -1;           // the TUN fd we adopted (closed with the tunnel)
+  pid_t pid = -1;            // pkexec/helper process (reaped lazily)
+  std::string sockPath;
+  std::string logPath;       // <filesDir>/logs/helper-log.txt (root appends)
+};
+HelperState g_helper;
+std::mutex g_helper_mutex;
+
+TunnelEventSink g_tunnel_sink = nullptr;
+void* g_tunnel_sink_ctx = nullptr;
+std::atomic<int> g_async_stop_gen{0};   // stop generations during async bring-up
+std::atomic<bool> g_async_bringing{false};
+
+void EmitTunnelEvent(bool up, int port, int session, const std::string& reason) {
+  if (g_tunnel_sink == nullptr) return;
+  TunnelEvent e;
+  e.up = up;
+  e.port = port;
+  e.session = session;
+  e.reason = reason;
+  g_tunnel_sink(g_tunnel_sink_ctx, e);
+}
+
+std::string HelperLogLine(const std::string& what) {
+  char stamp[40];
+  const time_t now = time(nullptr);
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tmv);
+  return std::string("[") + stamp + "] desktop-engine: " + what + "\n";
+}
+
+// The helper's own stderr lands in its own separable log file (the owner's
+// logging decree: aether / zeptun / helper logs must stay distinguishable).
+void HelperLog(const std::string& line) {
+  const std::string& path = g_helper.logPath;
+  if (path.empty()) return;
+  FILE* f = fopen(path.c_str(), "ab");
+  if (f == nullptr) return;
+  fwrite(line.data(), 1, line.size(), f);
+  fclose(f);
+}
+
+// Where the system-installed helper must live. pkexec only executes
+// root-owned paths, so the BUNDLED helper installs itself there on first
+// connect (pkexec /usr/bin/env <bundle> --self-install — ONE prompt).
+static const char* kHelperInstallPath = "/usr/libexec/zedvpn-tunnel-helper";
+static const char* kHelperPolicyInstallPath =
+    "/usr/share/polkit-1/actions/com.zedvpn.app.tunnel-helper.policy";
+
+bool HelperInstalled() {
+  struct stat st;
+  return stat(kHelperInstallPath, &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_uid == 0 && (st.st_mode & 0222) == 0 &&
+         access(kHelperInstallPath, X_OK) == 0 &&
+         stat(kHelperPolicyInstallPath, &st) == 0;
+}
+
+// v1.0.1 — the Flatpak probe: the companion package's two files on the
+// HOST filesystem (flatpak-spawn exits nonzero when either is missing).
+bool HelperInstalledOnHost() {
+  bool ok = false;
+  RunCapture("flatpak-spawn --host sh -c 'test -x " +
+                 std::string(kHelperInstallPath) + " -a -f " +
+                 std::string(kHelperPolicyInstallPath) + "'",
+             &ok);
+  return ok;
+}
+
+// One pkexec round: /usr/bin/env (a root-owned system binary — pkexec's
+// refusal to execute user-writable BUNDLE paths does not apply to it) runs
+// the bundled helper as root, whose --self-install copies itself to
+// /usr/libexec and writes the Polkit action, verifying both (fail-closed).
+bool EnsureHelperInstalled(std::string* err) {
+  // v1.0.1 — inside a Flatpak the bundled helper CANNOT self-install (the
+  // host cannot see the sandbox's /app tree). The tunnel mode needs the
+  // HOST-side companion package instead — probe it honestly and point the
+  // user at the install step; the proxy mode works without it.
+  if (InFlatpakSandbox()) {
+    if (HelperInstalledOnHost()) return true;
+    *err = "the Flatpak build needs the host-side helper package for the "
+           "tunnel mode (zedvpn-tunnel-helper .deb/.rpm from the release "
+           "page — see packaging/linux/README.md); the proxy mode works "
+           "without it";
+    return false;
+  }
+  if (HelperInstalled()) return true;
+  const DesktopPaths& p = Paths();
+  if (p.helperBin.empty() || access(p.helperBin.c_str(), X_OK) != 0) {
+    *err = "the privilege helper is missing from the bundle (" + p.helperBin +
+           ") — is this a complete desktop bundle?";
+    return false;
+  }
+  const char* env_exe = access("/usr/bin/env", X_OK) == 0 ? "/usr/bin/env"
+                                                          : "/bin/env";
+  if (access(env_exe, X_OK) != 0) {
+    *err = "/usr/bin/env is not available — cannot bootstrap the privilege "
+           "helper on this system";
+    return false;
+  }
+  const char* pkexec = access("/usr/bin/pkexec", X_OK) == 0
+                           ? "/usr/bin/pkexec"
+                           : "/bin/pkexec";
+  if (access(pkexec, X_OK) != 0) {
+    *err = "pkexec (polkit) is not available — install policykit-1 to use "
+           "the tunnel mode, or run the app from an administrator session";
+    return false;
+  }
+  char self_install[] = "--self-install";
+  char* const argv[] = {const_cast<char*>(env_exe),
+                        const_cast<char*>(p.helperBin.c_str()), self_install,
+                        nullptr};
+  HelperLog(HelperLogLine("bootstrap: installing the privilege helper + Polkit "
+                          "action (one pkexec password prompt)"));
+  pid_t pid = -1;
+  if (posix_spawn(&pid, pkexec, nullptr, nullptr, argv, environ) != 0) {
+    *err = "spawning pkexec failed";
+    return false;
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0) {
+    *err = "waiting for pkexec failed";
+    return false;
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == 126) {
+      *err = "the administrator permission was declined (polkit) — the tunnel "
+             "cannot be set up without it";
+    } else if (code == 127) {
+      *err = "pkexec failed to run the installer (127) — is policykit-1 "
+             "installed and a polkit agent active?";
+    } else {
+      *err = "installing the privilege helper failed (exit " +
+             std::to_string(code) + ")";
+    }
+    return false;
+  }
+  if (!HelperInstalled()) {
+    *err = "the helper did not land at " + std::string(kHelperInstallPath) +
+           " after installation";
+    return false;
+  }
+  HelperLog(HelperLogLine("bootstrap: helper installed system-wide"));
+  return true;
+}
+
+// Spawns `pkexec zedvpn-tunnel-helper --serve <sock>` and connects.
+// `stop_gen` is the async stop generation at bring-up entry — a disconnect
+// during the Polkit dialog cancels the wait instead of hanging for minutes.
+//
+// LOCK DISCIPLINE (the deadlock lesson): the LONG waits (spawn → socket →
+// connect, up to 180 s while the user stares at the password prompt) run
+// WITHOUT g_helper_mutex — only the brief state updates take it. A single
+// bring-up worker exists at a time (g_async_bringing), so the unlocked
+// stretches are worker-owned; StopTunnel's teardown may race them and the
+// worker treats every failed step as a clean abort.
+bool StartHelper(int stop_gen, std::string* err) {
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    if (g_helper.sock >= 0) return true;  // already serving
+  }
+
+  // The socket lives in the user's runtime dir (0700, user-owned) — the
+  // helper refuses root-owned socket dirs and checks SO_PEERCRED against
+  // the directory's owner. Inside a Flatpak only the app-private runtime
+  // subdir is writable AND host-visible at the same path — exactly where
+  // the host-side helper (root) needs to bind the socket.
+  const bool in_flatpak = InFlatpakSandbox();
+  const char* xdg = getenv("XDG_RUNTIME_DIR");
+  std::string dir;
+  if (xdg && *xdg) {
+    if (in_flatpak) {
+      const char* app_id = getenv("FLATPAK_ID");
+      dir = std::string(xdg) + "/app/" +
+            (app_id != nullptr && *app_id != 0
+                 ? app_id
+                 : "com.zedvpn.app") +
+            "/zedvpn";
+    } else {
+      dir = std::string(xdg) + "/zedvpn";
+    }
+  } else {
+    dir = "/tmp/zedvpn-helper-" + std::to_string(static_cast<long>(getuid()));
+  }
+  MkDirAll(dir);
+  chmod(dir.c_str(), 0700);
+  const std::string path = dir + "/tunnel-helper.sock";
+  unlink(path.c_str());  // a stale socket from a crashed pair
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    g_helper.sockPath = path;
+    g_helper.logPath = Paths().filesDir + "/logs/helper-log.txt";
+  }
+
+  // The helper's stderr → its own log file (created by US, appended by root
+  // through the inherited descriptor — the app can read it back).
+  const int log_fd = open(g_helper.logPath.c_str(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  if (log_fd >= 0) {
+    posix_spawn_file_actions_adddup2(&fa, log_fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, log_fd, 2);
+  }
+  char sock_arg[256];
+  snprintf(sock_arg, sizeof(sock_arg), "%s", path.c_str());
+  pid_t pid = -1;
+  int rc = -1;
+  if (in_flatpak) {
+    // v1.0.1 — the Flatpak VPN bridge: pkexec and the companion helper
+    // live on the HOST. flatpak-spawn --host (org.freedesktop.Flatpak is
+    // granted by the manifest) runs the host's pkexec; the session vars
+    // are forwarded explicitly, and the session-bus address is REBUILT as
+    // the standard user bus (unix:path=$XDG_RUNTIME_DIR/bus — the same
+    // socket on both sides of the sandbox) so the polkit prompt can be
+    // driven by the desktop's authentication agent.
+    std::vector<std::string> hold;
+    hold.push_back("flatpak-spawn");
+    hold.push_back("--host");
+    hold.push_back("--forward-fd=1");
+    hold.push_back("--forward-fd=2");
+    if (xdg != nullptr && *xdg != 0) {
+      hold.push_back("--env=XDG_RUNTIME_DIR=" + std::string(xdg));
+      hold.push_back("--env=DBUS_SESSION_BUS_ADDRESS=unix:path=" +
+                     std::string(xdg) + "/bus");
+    }
+    static const char* const kForward[] = {
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "LANG", "XAUTHORITY"};
+    for (const char* name : kForward) {
+      const char* const v = getenv(name);
+      if (v != nullptr && *v != 0) {
+        hold.push_back(std::string("--env=") + name + "=" + v);
+      }
+    }
+    hold.push_back("pkexec");
+    hold.push_back(kHelperInstallPath);
+    hold.push_back("--serve");
+    hold.push_back(sock_arg);
+    std::vector<char*> spawn_argv;
+    spawn_argv.reserve(hold.size() + 1);
+    for (const std::string& a : hold) {
+      spawn_argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    spawn_argv.push_back(nullptr);
+    rc = posix_spawn(&pid, "/usr/bin/flatpak-spawn", &fa, nullptr,
+                     spawn_argv.data(), environ);
+  } else {
+    const char* pkexec = access("/usr/bin/pkexec", X_OK) == 0
+                             ? "/usr/bin/pkexec"
+                             : "/bin/pkexec";
+    char* const argv[] = {const_cast<char*>("pkexec"),
+                          const_cast<char*>(kHelperInstallPath),
+                          const_cast<char*>("--serve"), sock_arg, nullptr};
+    rc = posix_spawn(&pid, pkexec, &fa, nullptr, argv, environ);
+  }
+  posix_spawn_file_actions_destroy(&fa);
+  if (log_fd >= 0) close(log_fd);
+  if (rc != 0) {
+    *err = in_flatpak ? "spawning flatpak-spawn failed (is the "
+                         "org.freedesktop.Flatpak grant present?)"
+                      : "spawning the privilege helper failed";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    g_helper.pid = pid;
+  }
+
+  // Wait for the socket (pkexec may sit on a password prompt for minutes —
+  // the Dart walk's Linux tunnelUp budget covers it) and connect. NO lock:
+  // a concurrent StopTunnel must stay responsive.
+  const int kWaitMs = 180000;  // mirrors the Android permission budget
+  bool appeared = false;
+  for (int waited = 0; waited < kWaitMs; waited += 100) {
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) {
+      appeared = true;
+      break;
+    }
+    if (g_async_stop_gen.load() != stop_gen) {
+      kill(pid, SIGTERM);  // cancel the dialog; the walk already ended
+      *err = "cancelled while waiting for the privilege prompt";
+      return false;
+    }
+    usleep(100 * 1000);
+  }
+  if (!appeared) {
+    *err = "the privilege helper did not come up (did the polkit password "
+           "prompt appear? is a polkit authentication agent running?)";
+    kill(pid, SIGTERM);
+    return false;
+  }
+  int sock = -1;
+  for (int waited = 0; waited < 10000 && sock < 0; waited += 200) {
+    sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock >= 0) {
+      sockaddr_un sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sun_family = AF_UNIX;
+      strncpy(sa.sun_path, path.c_str(), sizeof(sa.sun_path) - 1);
+      if (connect(sock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+        close(sock);
+        sock = -1;
+        usleep(200 * 1000);
+      }
+    }
+  }
+  if (sock < 0) {
+    *err = "could not connect to the privilege helper";
+    kill(pid, SIGTERM);
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    g_helper.sock = sock;
+  }
+  HelperLog(HelperLogLine("helper: connected (pkexec pid " +
+                          std::to_string(static_cast<long>(pid)) + ")"));
+  return true;
+}
+
+// One request → one reply line, optionally receiving an fd (SCM_RIGHTS).
+bool HelperRequest(const char* cmd, std::string* reply, int* fd_out) {
+  std::lock_guard<std::mutex> lock(g_helper_mutex);
+  if (g_helper.sock < 0) {
+    *reply = "ERR helper is not running";
+    return false;
+  }
+  const std::string line = std::string(cmd) + "\n";
+  if (write(g_helper.sock, line.data(), line.size()) !=
+      static_cast<ssize_t>(line.size())) {
+    *reply = "ERR writing to the helper failed";
+    return false;
+  }
+  char buf[512];
+  iovec iov{buf, sizeof(buf) - 1};
+  char control[64];
+  msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  const ssize_t n = recvmsg(g_helper.sock, &msg, 0);
+  if (n <= 0) {
+    *reply = "ERR the helper closed the connection";
+    return false;
+  }
+  buf[n] = 0;
+  *reply = buf;
+  if (fd_out != nullptr) *fd_out = -1;
+  for (cmsghdr* ch = CMSG_FIRSTHDR(&msg); ch != nullptr;
+       ch = CMSG_NXTHDR(&msg, ch)) {
+    if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS &&
+        ch->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      int got = -1;
+      memcpy(&got, CMSG_DATA(ch), sizeof(int));
+      if (fd_out != nullptr) {
+        *fd_out = got;
+      } else {
+        close(got);
+      }
+    }
+  }
+  return reply->rfind("OK", 0) == 0;
+}
+
+// Tears the helper pair down: sends `down` (the helper reverts routes/rules/
+// resolved on it OR on EOF), closes the socket and the adopted fd, and reaps
+// the process from a detached thread. Idempotent; takes g_helper_mutex only
+// for the brief state swap (never blocks: the long waits in StartHelper run
+// unlocked — the deadlock lesson).
+void StopHelperPair() {
+  int sock = -1, tun_fd = -1;
+  pid_t pid = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    sock = g_helper.sock;
+    g_helper.sock = -1;
+    tun_fd = g_helper.tun_fd;
+    g_helper.tun_fd = -1;
+    pid = g_helper.pid;
+    g_helper.pid = -1;
+  }
+  if (sock >= 0) {
+    // best-effort `down` (EOF triggers the same teardown in the helper)
+    (void)!write(sock, "down\n", 5);
+    shutdown(sock, SHUT_RDWR);
+    close(sock);
+  }
+  if (tun_fd >= 0) {
+    close(tun_fd);  // the interface dies with the last fd
+  }
+  if (pid > 0) {
+    std::thread([pid] {
+      for (int i = 0; i < 50; ++i) {
+        if (waitpid(pid, nullptr, WNOHANG) == pid) return;
+        usleep(100 * 1000);
+      }
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+    }).detach();
+  }
+}
+#endif  // !_WIN32
+
+// ---- the core log capture state ----
+constexpr int64_t kLogMaxBytes = 1024 * 1024;  // the Kotlin budget
+std::string g_log_dir;    // <filesDir>/logs
+std::string g_log_path;   // .../core-log.txt
+std::string g_log_prev;   // .../core-log.1.txt
+std::mutex g_log_clear_mutex;
+bool g_log_clear_requested = false;
+bool g_log_installed = false;
+
+std::string DirName(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  if (slash == std::string::npos) return ".";
+  if (slash == 0) return "/";
+  return path.substr(0, slash);
+}
+
+bool PathExists(const std::string& p) {
+#ifdef _WIN32
+  // v4.39 — W entry point: the v4.36 GetFileAttributesA misread every
+  // non-ASCII path (same class as the LoadLibrary 126).
+  return GetFileAttributesW(Utf8ToWide(p).c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+  struct stat st {};
+  return stat(p.c_str(), &st) == 0;
+#endif
+}
+
+void MkDirAll(const std::string& path) {
+  std::string cur;
+  size_t i = 0;
+  if (!path.empty() && (path[0] == '/' || path[0] == '\\')) {
+    cur = path[0];
+    i = 1;
+  }
+  while (i < path.size()) {
+    const size_t next = path.find_first_of("/\\", i);
+    const std::string seg =
+        path.substr(i, next == std::string::npos ? std::string::npos : next - i);
+    if (!seg.empty()) {
+      if (cur.empty() && path[0] != '/' && path[0] != '\\') {
+        cur = seg;  // relative / windows drive-relative
+      } else {
+        cur += (cur.empty() || cur.back() == '/' || cur.back() == '\\')
+                   ? ""
+                   : "/";
+        cur += seg;
+      }
+      if (!PathExists(cur)) MKDIR(cur.c_str());
+    }
+    if (next == std::string::npos) break;
+    i = next + 1;
+  }
+}
+
+std::string ExePath() {
+#ifdef _WIN32
+  wchar_t buf[MAX_PATH];
+  const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+  return n > 0 ? WideToUtf8(buf, n) : std::string("zedvpn.exe");
+#else
+  char buf[4096];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return std::string();
+  buf[n] = 0;
+  return std::string(buf, n);
+#endif
+}
+
+std::string HomeDataDir() {
+#ifdef _WIN32
+  wchar_t roaming[MAX_PATH];
+  if (SUCCEEDED(
+          SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, roaming))) {
+    return WideToUtf8(roaming, wcslen(roaming)) + "\\zedvpn";
+  }
+  wchar_t buf[MAX_PATH];
+  if (_wgetcwd(buf, MAX_PATH)) {
+    return WideToUtf8(buf, wcslen(buf)) + "\\zedvpn";
+  }
+  return "zedvpn";
+#else
+  const char* xdg = getenv("XDG_DATA_HOME");
+  if (xdg && *xdg) return std::string(xdg) + "/zedvpn";
+  const char* home = getenv("HOME");
+  if (home && *home) return std::string(home) + "/.local/share/zedvpn";
+  char buf[4096];
+  if (GETCWD(buf, sizeof(buf))) return std::string(buf) + "/zedvpn";
+  return "zedvpn";
+#endif
+}
+
+#ifdef _WIN32
+// The Cloudflare WARP pools aether itself scans (aether/src/prober.rs at the
+// frozen pin, MASQUE_CIDRS_V4 + MASQUE_DOH + the API fronts from consts.rs).
+// Windows only: excluded from the tunnel so the WARP-leg dials keep the
+// physical path (the `-only` families are refused earlier, on the Dart side).
+const char* kWarpExcludeWindows[] = {
+    "1.1.1.1/32",        "1.0.0.1/32",        "162.159.36.0/24",
+    "162.159.46.0/24",   "162.159.137.0/24",  "162.159.192.0/24",
+    "162.159.193.0/24",  "162.159.195.0/24",  "162.159.196.0/24",
+    "162.159.197.0/24",  "162.159.198.0/24",  "162.159.199.0/24",
+    "162.159.204.0/24",  "172.65.251.0/24",   "188.114.96.0/24",
+    "188.114.97.0/24",   "188.114.98.0/24",   "188.114.99.0/24",
+    "104.18.0.0/24",     "104.24.4.0/24",
+};
+#endif  // _WIN32
+
+#ifdef _WIN32
+// r32 — the routing area on Windows (item 13). Dart hands the composed
+// routes text (the country profile + the user's own [direct] list) over
+// with startVpn / setDirectRoutes; its IPv4 CIDRs are EXCLUDED from the TUN
+// (Windows has no per-process route: the core's own direct dials to those
+// ranges must take the physical path instead of looping back into the TUN
+// — and every other app's traffic to them goes direct too, the Android
+// semantics of a [direct] range), and its domain suffixes stay DIRECT in
+// the PAC / the manual bypass list.
+std::mutex g_direct_mutex;
+std::vector<std::string> g_direct_cidrs;
+// Round 32 routing (Iran profile): zeptun at the pin (08a1ab05) keeps at
+// most 32 excludes in its fixed list (config.zig max_prefixes) and its
+// Windows route code installs ONLY that list (route/windows.zig applyRoutes
+// walks cfg.route.exclude; the overflow lands in exclude_extra, which only
+// the Linux backend reads). The old 4096 cap therefore installed the WARP
+// pool + the first 12 Iranian /24s and silently dropped ~1960 ranges. The
+// slots left after the WARP pool now go to the private ranges and the
+// WIDEST [direct] ranges (SelectTunExcludes); every other [direct] target
+// of a proxied app is dialled by the front over the physical uplink.
+const size_t kZeptunExcludeSlots = 32;
+size_t DirectExcludeBudget() {
+  const size_t warp = sizeof(kWarpExcludeWindows) / sizeof(kWarpExcludeWindows[0]);
+  return warp >= kZeptunExcludeSlots ? 0 : kZeptunExcludeSlots - warp;
+}
+#endif  // _WIN32
+
+#ifdef _WIN32
+// r31 — a TOML basic string (double-quoted, backslash and quote escaped):
+// the Windows paths carry backslashes and may carry quotes or non-ASCII.
+std::string TomlString(const std::string& raw) {
+  std::string out = "\"";
+  for (const char c : raw) {
+    if (c == '\\' || c == '"') out += '\\';
+    out += c;
+  }
+  out += "\"";
+  return out;
+}
+#endif  // _WIN32
+
+std::string BuildZeptunToml(int port, bool tcpOnly, bool socksStrict) {
+  std::string doc;
+  doc.reserve(900);
+  doc += "preset = \"desktop\"\n";
+  doc += "\n[tun]\n";
+  doc += "name = \"zedvpn0\"\n";
+  doc += "address = [\"172.19.0.1/30\"]\n";
+#ifdef _WIN32
+  doc += "guid = \"{6B9C1A4E-8F2D-4C37-9E61-2D0A5F3B7E88}\"\n";
+#endif
+  doc += "\n[handler]\n";
+  doc += "kind = \"socks5\"\n";
+  doc += "\n[handler.socks5]\n";
+  doc += "server = \"127.0.0.1:";
+  doc += std::to_string(port);
+  doc += "\"\n";
+  // v4.31b (the masquerading-TOML lesson): the VALUE is the document schema's
+  // bool `false`, never the enum tag string "disabled". Only emitted for
+  // TCP-only modes, exactly like the Kotlin builder.
+  if (tcpOnly) doc += "udp = false\n";
+  // v4.38 — the psiphon tunnel data-path fix (the round-13 addendum defect,
+  // every version: proxy worked, tunnel showed Connected with no data).
+  // The psiphon family's SOCKS target is psiphon-tunnel-core's goptlib
+  // server; its socksFlushReadBuffer (psiphon/common/goptlib/socks.go)
+  // rejects ANY byte buffered after a SOCKS message. zeptun's defaults
+  // pipeline the handshake (greeting+request in one write — and pooled
+  // connections always) and attach optimistic data, so every TCP flow of
+  // the psiphon tunnel died at the handshake while the sequential probe
+  // passed. Strict mode = a fully sequential SOCKS5 client (same keys as
+  // the Kotlin + Dart builders; byte-level proof:
+  // scripts/psiphon_socks_pipeline_check.py).
+  if (socksStrict) {
+    doc += "pipeline = false\n";
+    doc += "optimistic_data = false\n";
+  }
+  doc += "\n[dns]\n";
+  doc += "fake_ip = true\n";
+#ifdef _WIN32
+  // r31 — the browser fix, DNS half (owner: Aether tunnel up, Telegram
+  // works, browsers get nothing). zeptun puts the fake-ip resolver on the
+  // adapter, but Windows' multi-homed resolver ALSO asks the physical
+  // adapter's (on-link, never tunneled) DNS server and takes whichever
+  // answers first — poisoned answers for blocked names won. hijack = true
+  // answers EVERY port-53 query that enters the TUN from the fake-ip table,
+  // and with strict (below) zeptun's WFP sublayer blocks port 53 on every
+  // other interface (zedvpn.exe itself stays permitted).
+  doc += "hijack = true\n";
+#endif
+  doc += "\n[route]\n";
+  doc += "auto_route = true\n";
+#ifdef _WIN32
+  // r31 — strict route: zeptun's WFP filters (dynamic session — they die
+  // with the process) permit zedvpn.exe and the two child cores, permit
+  // the TUN, block port-53 leaks (hijack above) and, because the TUN has no
+  // IPv6 address, block IPv6 connects that would bypass the IPv4-only TUN
+  // (the IPv6 leak; apps fall back to IPv4 at once).
+  doc += "strict = true\n";
+  {
+    const DesktopPaths& p = Paths();
+    // r32 Lantern — lantern.exe dials its own servers (pinned to the
+    // physical interface, lanternsidecar --bypass-physical), so the strict
+    // filters must permit it like the two child cores.
+    doc += "allow_app = [" + TomlString(p.psiphonBin) + ", " +
+           TomlString(p.lyrebirdBin) + ", " + TomlString(p.lanternBin) +
+           "]\n";
+  }
+  doc += "exclude = [";
+  for (size_t i = 0; i < sizeof(kWarpExcludeWindows) / sizeof(kWarpExcludeWindows[0]);
+       ++i) {
+    if (i) doc += ", ";
+    doc += "\"";
+    doc += kWarpExcludeWindows[i];
+    doc += "\"";
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_direct_mutex);
+    size_t n = 0;
+    for (const std::string& cidr : g_direct_cidrs) {
+      if (n++ >= DirectExcludeBudget()) break;
+      doc += ", \"" + cidr + "\"";
+    }
+  }
+  doc += "]\n";
+#else
+  doc += "exclude_uid = [\"";
+  doc += std::to_string(static_cast<int>(getuid()));
+  doc += "\"]\n";
+#endif
+  return doc;
+}
+
+#ifndef _WIN32
+// v4.37 — the HELPER-mode TOML: the privileged bring-up (TUN + address +
+// MTU + policy routes/rules + the resolved DNS delegation) was ALREADY done
+// by zedvpn-tunnel-helper, which handed us the open TUN fd. zeptun adopts
+// it in .fd mode (the Android VpnService model: raw IP packets, one queue,
+// no vnet header) and runs the UNPRIVILEGED data plane only. The route
+// section is intentionally absent — RouteConfig.auto_route defaults to false
+// and the rules live in the helper's table 2022 (config keys per the frozen
+// pin: tun.fd sets device.kind = .fd, tun.configure skips the link setup).
+std::string BuildZeptunTomlFd(int port, bool tcpOnly, int fd, bool socksStrict) {
+  std::string doc;
+  doc.reserve(300);
+  doc += "preset = \"desktop\"\n";
+  doc += "\n[tun]\n";
+  doc += "fd = ";
+  doc += std::to_string(fd);
+  doc += "\n";
+  doc += "configure = false\n";
+  doc += "\n[handler]\n";
+  doc += "kind = \"socks5\"\n";
+  doc += "\n[handler.socks5]\n";
+  doc += "server = \"127.0.0.1:";
+  doc += std::to_string(port);
+  doc += "\"\n";
+  if (tcpOnly) doc += "udp = false\n";
+  // v4.38 — the psiphon strict-socks keys, identical to BuildZeptunToml
+  // (the helper path serves the same psiphon family; see the comment there).
+  if (socksStrict) {
+    doc += "pipeline = false\n";
+    doc += "optimistic_data = false\n";
+  }
+  doc += "\n[dns]\n";
+  doc += "fake_ip = true\n";
+  return doc;
+}
+#endif  // !_WIN32
+
+// The reader thread of the capture (single writer — the Kotlin discipline).
+void LogReaderLoop(int read_fd) {
+  std::string current = g_log_path;
+  std::string prev = g_log_prev;
+  FILE* out = nullptr;
+  int64_t written = 0;
+  auto reopen = [&](bool truncate) {
+    if (out) fclose(out);
+    out = nullptr;
+    if (!truncate) {
+      FILE* probe = FileOpen(current, "rb");
+      if (probe) {
+#ifdef _WIN32
+        _fseeki64(probe, 0, SEEK_END);
+        const int64_t len = _ftelli64(probe);
+#else
+        fseeko(probe, 0, SEEK_END);
+        const int64_t len = ftello(probe);
+#endif
+        fclose(probe);
+        if (len >= kLogMaxBytes) {
+          FileRemove(prev);
+          FileRename(current, prev);  // rotate: keep ONE generation
+        }
+      }
+    }
+    out = FileOpen(current, truncate ? "wb" : "ab");
+    written = 0;
+  };
+  reopen(false);
+  if (out) {
+    char stamp[40];
+    const time_t now = time(nullptr);
+    struct tm tmv {};
+#ifdef _WIN32
+    localtime_s(&tmv, &now);
+#else
+    localtime_r(&now, &tmv);
+#endif
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tmv);
+    fprintf(out, "\n=== Zed VPN session %s ===\n", stamp);
+    fflush(out);
+  }
+  char buf[64 * 1024];
+  for (;;) {
+    const auto n =
+#ifdef _WIN32
+        _read(read_fd, buf, sizeof(buf));
+#else
+        read(read_fd, buf, sizeof(buf));
+#endif
+    if (n <= 0) break;
+    {
+      std::lock_guard<std::mutex> lock(g_log_clear_mutex);
+      if (g_log_clear_requested) {
+        g_log_clear_requested = false;
+        reopen(true);  // consumed on the next chunk (single-writer)
+      } else if (written >= kLogMaxBytes) {
+        reopen(false);
+      }
+    }
+    if (!out) reopen(true);
+    if (out && n > 0) {
+      fwrite(buf, 1, static_cast<size_t>(n), out);
+      written += n;
+      fflush(out);
+    }
+  }
+  if (out) fclose(out);
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ paths --
+const DesktopPaths& Paths() {
+  static DesktopPaths cached;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const std::string exe = ExePath();
+    cached.exeDir = DirName(exe);
+    cached.filesDir = HomeDataDir();
+    MkDirAll(cached.filesDir);
+#ifdef _WIN32
+    // Everything lives beside the executable; the DLL search order finds it.
+    cached.aetherLib = cached.exeDir + "\\aether.dll";
+    cached.zeptunLib = cached.exeDir + "\\zeptun.dll";
+    cached.lyrebirdBin = cached.exeDir + "\\lyrebird.exe";
+    cached.psiphonBin = cached.exeDir + "\\psiphon.exe";
+    cached.lanternBin = cached.exeDir + "\\lantern.exe";
+    // «Tor over WARP» — the official C Tor runs as a separate process over
+    // the WARP leg's SOCKS listener (lib/connection/tor_exe.dart).
+    cached.torBin = cached.exeDir + "\\tor.exe";
+    // The privilege helper is a Linux concept (Polkit); Windows keeps its
+    // own requireAdministrator manifest model — both stay empty here.
+#else
+    // Flutter's linux bundle convention: shared libraries under lib/.
+    // The executable's INSTALL_RPATH is $ORIGIN/lib (linux/CMakeLists.txt).
+    cached.aetherLib = cached.exeDir + "/lib/libaether.so";
+    cached.zeptunLib = cached.exeDir + "/lib/libzeptun.so";
+    cached.lyrebirdBin = cached.exeDir + "/lyrebird";
+    cached.psiphonBin = cached.exeDir + "/psiphon";
+    cached.lanternBin = cached.exeDir + "/lantern";  // not shipped on Linux
+    // v4.37 — the bundled privilege helper + its Polkit action, shipped in
+    // the bundle root by linux/CMakeLists.txt (installed system-wide on the
+    // first tunnel connect; see EnsureHelperInstalled).
+    cached.helperBin = cached.exeDir + "/zedvpn-tunnel-helper";
+    cached.helperPolicy =
+        cached.exeDir + "/com.zedvpn.app.tunnel-helper.policy";
+#endif
+  });
+  return cached;
+}
+
+std::string PreloadAetherLibrary() {
+#ifndef _WIN32
+  const std::string& path = Paths().aetherLib;
+  if (!PathExists(path)) {
+    return std::string("libaether.so missing from the bundle (") + path + ")";
+  }
+  if (dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+    const char* why = dlerror();
+    return std::string("dlopen ") + path + " failed: " + (why ? why : "?");
+  }
+  return "";
+#else
+  // Windows: LoadLibrary searches the application directory first — the
+  // Dart side's DynamicLibrary.open('aether.dll') finds it natively. Nothing
+  // to preload; existence is checked (the file must ship in the bundle).
+  if (!PathExists(Paths().aetherLib)) {
+    return std::string("aether.dll missing from the bundle (") +
+           Paths().aetherLib + ")";
+  }
+  return "";
+#endif
+}
+
+std::string LoadZeptunLibrary() {
+  std::call_once(g_zeptun_once, LoadZeptunOnce);
+  return g_zeptun_error;
+}
+
+bool ZeptunLibraryLoaded() {
+  std::call_once(g_zeptun_once, LoadZeptunOnce);
+  return g_zeptun.handle != nullptr;
+}
+
+// -------------------------------------------------------------- core log --
+void InstallCoreLogCapture() {
+  if (g_log_installed) return;
+  const DesktopPaths& p = Paths();
+  g_log_dir = p.filesDir + "/logs";
+  MkDirAll(g_log_dir);
+  g_log_path = g_log_dir + "/core-log.txt";
+  g_log_prev = g_log_dir + "/core-log.1.txt";
+  // v4.34 decree: every process starts with an EMPTY capture (a force-killed
+  // session leaves no residue either).
+  FileRemove(g_log_path);
+  FileRemove(g_log_prev);
+
+#ifdef _WIN32
+  int fds[2];
+  if (_pipe(fds, 64 * 1024, _O_BINARY) != 0) return;
+  const int read_fd = fds[0];
+  const int write_fd = fds[1];
+#else
+  int fds[2];
+  if (pipe(fds) != 0) return;
+  const int read_fd = fds[0];
+  const int write_fd = fds[1];
+#endif
+  std::thread(LogReaderLoop, read_fd).detach();
+  // Redirect the process stdout+stderr onto the pipe. The embedded Rust core
+  // (aether) writes its env_logger output to fd 2 — the whole point of the
+  // capture (the Kotlin layer does the same with Os.dup2).
+#ifdef _WIN32
+  _dup2(write_fd, 1);
+  _dup2(write_fd, 2);
+  _close(write_fd);  // the reader keeps fds[0]; the write end lives as 1 & 2
+  // r32 (Tor round) — the Win32 standard handles too. The UCRT's _dup2 only
+  // calls SetStdHandle for fds 0-2 in a CONSOLE app
+  // (__acrt_lowio_set_os_handle checks _query_app_type()); zedvpn.exe is a
+  // /SUBSYSTEM:WINDOWS app, so STD_ERROR_HANDLE stayed NULL. The embedded
+  // aether core is Rust: its env_logger and arti's tracing write through
+  // std::io::stderr → GetStdHandle(STD_ERROR_HANDLE), which a NULL handle
+  // turns into a silent sink (and aether.dll links its own static CRT, so
+  // the runner's fd table is not even visible to it). Every core and Tor
+  // line ("[*] tor …: …", the bootstrap percentages, the core's own exit
+  // reason) was therefore thrown away on Windows, while Android's
+  // Os.dup2 capture shows them — the in-app core log carried only the
+  // runner's and zeptun's lines, which is why a Windows Tor failure left
+  // no evidence. Pointing the Win32 handles at the same pipe fixes that;
+  // child processes started with inherited stdio (arti's lyrebird PT)
+  // land in the same capture, as on Android.
+  {
+    const intptr_t out_h = _get_osfhandle(1);
+    const intptr_t err_h = _get_osfhandle(2);
+    if (out_h != -1) ::SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(out_h));
+    if (err_h != -1) ::SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(err_h));
+  }
+#else
+  dup2(write_fd, 1);
+  dup2(write_fd, 2);
+  close(write_fd);
+#endif
+  g_log_installed = true;
+}
+
+std::string ReadCoreLogTail(int tailBytes, int64_t* totalBytesOut) {
+  int64_t& total = *totalBytesOut;
+  total = 0;
+  if (tailBytes < 1024) tailBytes = 1024;
+  if (tailBytes > 1024 * 1024) tailBytes = 1024 * 1024;
+
+  int64_t currentLen = 0, prevLen = 0;
+  {
+    FILE* f = FileOpen(g_log_path, "rb");
+    if (f) {
+#ifdef _WIN32
+      _fseeki64(f, 0, SEEK_END);
+      currentLen = _ftelli64(f);
+#else
+      fseeko(f, 0, SEEK_END);
+      currentLen = ftello(f);
+#endif
+      fclose(f);
+    }
+    f = FileOpen(g_log_prev, "rb");
+    if (f) {
+#ifdef _WIN32
+      _fseeki64(f, 0, SEEK_END);
+      prevLen = _ftelli64(f);
+#else
+      fseeko(f, 0, SEEK_END);
+      prevLen = ftello(f);
+#endif
+      fclose(f);
+    }
+  }
+  total = currentLen + prevLen;
+
+  const int64_t tail = tailBytes;
+  int64_t fromPrev = tail - currentLen;
+  if (fromPrev < 0) fromPrev = 0;
+  if (fromPrev > prevLen) fromPrev = prevLen;
+  std::string out;
+  out.reserve(static_cast<size_t>(tail));
+  if (fromPrev > 0) {
+    // r31 — FileOpen (the W entry point on Windows): the plain fopen here
+    // missed the previous rotation under a non-ASCII profile path.
+    FILE* f = FileOpen(g_log_prev, "rb");
+    if (f) {
+#ifdef _WIN32
+      _fseeki64(f, prevLen - fromPrev, SEEK_SET);
+#else
+      fseeko(f, prevLen - fromPrev, SEEK_SET);
+#endif
+      std::string chunk(static_cast<size_t>(fromPrev), '\0');
+      const size_t got = fread(&chunk[0], 1, chunk.size(), f);
+      out.append(chunk, 0, got);
+      fclose(f);
+    }
+  }
+  FILE* f = FileOpen(g_log_path, "rb");
+  if (f) {
+    const int64_t currentFrom = currentLen - (tail - fromPrev);
+#ifdef _WIN32
+    _fseeki64(f, currentFrom < 0 ? 0 : currentFrom, SEEK_SET);
+#else
+    fseeko(f, currentFrom < 0 ? 0 : currentFrom, SEEK_SET);
+#endif
+    std::string chunk(static_cast<size_t>(
+                          currentLen - (currentFrom < 0 ? 0 : currentFrom)),
+                      '\0');
+    const size_t got = fread(&chunk[0], 1, chunk.size(), f);
+    out.append(chunk, 0, got);
+    fclose(f);
+  }
+  return out;
+}
+
+void ClearCoreLog() {
+  std::lock_guard<std::mutex> lock(g_log_clear_mutex);
+  g_log_clear_requested = true;
+  FileRemove(g_log_path);
+  FileRemove(g_log_prev);
+}
+
+// ------------------------------------------------------------- core job --
+void SetCoreJob(int64_t job) {
+  std::lock_guard<std::mutex> lock(g_core_job_mutex);
+  g_core_job = job;
+}
+int64_t GetCoreJob() {
+  std::lock_guard<std::mutex> lock(g_core_job_mutex);
+  return g_core_job;
+}
+void ClearCoreJob() {
+  std::lock_guard<std::mutex> lock(g_core_job_mutex);
+  g_core_job = 0;
+}
+
+// ---------------------------------------------------------------- tunnel --
+namespace {
+
+// The shared zeptun bring-up: TOML in, engine up (or the honest error).
+TunnelStartResult BringUpZeptun(const std::string& toml) {
+  TunnelStartResult res{TunnelStartKind::kError, ""};
+  const std::string load_err = LoadZeptunLibrary();
+  if (!load_err.empty()) {
+    res.reason = "zeptun-library-missing: " + load_err;
+    return res;
+  }
+  Zeptun* engine = nullptr;
+  const int rc = g_zeptun.create_from_toml(toml.c_str(), toml.size(), &engine);
+  if (rc != ZEPTUN_OK || engine == nullptr) {
+    res.reason = std::string("zeptun-start-failed:rc=") + std::to_string(rc) +
+                 " (" + (g_zeptun.strerror_ ? g_zeptun.strerror_(rc) : "?") +
+                 ")";
+    // v4.40 — quote the tunnel library's own failure line (the wintun
+    // error code) into the reason: "rc=-5 (device error)" alone never told
+    // the owner WHAT failed; with the log bridge the exact Windows error
+    // (adapter creation, driver install, …) reaches the failure screen.
+    const std::string detail = LastZeptunFailureLine();
+    if (!detail.empty()) res.reason += " [" + detail + "]";
+    return res;
+  }
+  const int rc2 = g_zeptun.start(engine);
+  if (rc2 != ZEPTUN_OK) {
+    g_zeptun.destroy(engine);
+    res.reason = std::string("zeptun-start-failed:rc=") + std::to_string(rc2) +
+                 " (" + (g_zeptun.strerror_ ? g_zeptun.strerror_(rc2) : "?") +
+                 ")";
+    const std::string detail2 = LastZeptunFailureLine();
+    if (!detail2.empty()) res.reason += " [" + detail2 + "]";
+    return res;
+  }
+  g_tunnel.engine = engine;
+  g_tunnel.up = true;
+  res.kind = TunnelStartKind::kOk;
+  return res;
+}
+
+}  // namespace
+
+TunnelStartResult StartTunnel(int port, int session, bool tcpOnly,
+                               bool socksStrict) {
+  std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+  TunnelStartResult res{TunnelStartKind::kError, ""};
+
+  // The straggler gate (the v4.26 Kotlin lesson): a start superseded by a
+  // newer stop refuses to establish — nobody owns the TUN it would create.
+  if (session != 0 && session <= g_tunnel.stopGeneration) {
+    res.kind = TunnelStartKind::kStaleSession;
+    res.reason = "stale-start";
+    return res;
+  }
+
+  // A different target (port / udp mode) is a full restart, exactly like the
+  // Kotlin port-change branch; the same target is the plain re-entry.
+  if (g_tunnel.up) {
+    if (port != g_tunnel.port || tcpOnly != g_tunnel.tcpOnly) {
+      Zeptun* old = g_tunnel.engine;
+      g_tunnel.engine = nullptr;
+      g_tunnel.up = false;
+      if (old) {
+        if (g_zeptun.stop) g_zeptun.stop(old);
+        if (g_zeptun.destroy) g_zeptun.destroy(old);
+      }
+    } else {
+      res.kind = TunnelStartKind::kOk;
+      return res;  // already serving this exact target
+    }
+  }
+
+  res = BringUpZeptun(BuildZeptunToml(port, tcpOnly, socksStrict));
+  if (res.kind == TunnelStartKind::kOk) {
+    g_tunnel.port = port;
+    g_tunnel.tcpOnly = tcpOnly;
+    g_tunnel.session = session;
+    if (session > g_tunnel.liveSession) g_tunnel.liveSession = session;
+#ifdef _WIN32
+    // r31 — interface metric 1 on the Wintun adapter: Windows then ranks
+    // the TUN first for name resolution and source selection.
+    {
+      const std::string metric_err = winnet::SetTunInterfaceMetric();
+      fprintf(stderr, "tun: interface metric 1 %s\n",
+              metric_err.empty() ? "applied" : ("not applied: " + metric_err).c_str());
+    }
+#endif
+    // v4.40 — the system-proxy companion (owner round 14): while the
+    // whole-device tunnel is up, the OS proxy points at the same local
+    // SOCKS5 listener so proxy-only apps (browsers first) ride the tunnel
+    // too. Honest failure: the outcome lands in the captured core log,
+    // the tunnel itself is unaffected.
+    const std::string proxy_err = SetSystemProxy(port);
+    if (!proxy_err.empty()) {
+      fprintf(stderr,
+              "system-proxy: NOT set (err=\"%s\") — the tunnel still "
+              "works; proxy-aware apps may not follow it\n",
+              proxy_err.c_str());
+    } else {
+      fprintf(stderr,
+              "system-proxy: OS proxy -> socks5://127.0.0.1:%d "
+              "(restored on stop)\n",
+              port);
+    }
+  }
+  return res;
+}
+
+#ifndef _WIN32
+// ---- v4.37: the async helper bring-up (Linux normal-user tunnel mode) ----
+
+bool TunnelPrivilegeViaHelper() { return geteuid() != 0; }
+
+void SetTunnelEventSink(TunnelEventSink sink, void* ctx) {
+  g_tunnel_sink = sink;
+  g_tunnel_sink_ctx = ctx;
+}
+
+namespace {
+
+// The full helper-path bring-up, run on a worker thread. Every failure
+// surfaces through the event sink with the exact stage named — the walk's
+// tunnelStartFailed screen shows it verbatim.
+void HelperBringUpWorker(int port, int session, bool tcpOnly,
+                         bool socksStrict) {
+  const int stop_gen = g_async_stop_gen.load();
+
+  // Straggler gate: a stop already superseded this start.
+  if (session != 0 && session <= stop_gen) {
+    EmitTunnelEvent(false, 0, session, "stale-start");
+    g_async_bringing.store(false);
+    return;
+  }
+
+  // A previous session's tunnel (if any) must be gone before we build the
+  // next — no two TUNs, no two zeptun engines (the owner's lifecycle rules).
+  {
+    std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+    if (g_tunnel.up) {
+      Zeptun* old = g_tunnel.engine;
+      g_tunnel.engine = nullptr;
+      g_tunnel.up = false;
+      if (old) {
+        if (g_zeptun.stop) g_zeptun.stop(old);
+        if (g_zeptun.destroy) g_zeptun.destroy(old);
+      }
+    }
+  }
+  StopHelperPair();  // idempotent; reverts routes/rules of the old pair
+
+  std::string err;
+  if (!EnsureHelperInstalled(&err)) {
+    EmitTunnelEvent(false, 0, session, "helper-install-failed: " + err);
+    g_async_bringing.store(false);
+    return;
+  }
+  if (!StartHelper(stop_gen, &err)) {
+    EmitTunnelEvent(false, 0, session, "helper-start-failed: " + err);
+    g_async_bringing.store(false);
+    return;
+  }
+
+  std::string reply;
+  int fd = -1;
+  if (!HelperRequest("up", &reply, &fd) || fd < 0) {
+    // The reply carries the helper's own diagnosis (TUNSETIFF EPERM,
+    // netlink error, verification failure …) — strip the "ERR " prefix.
+    const std::string why = reply.rfind("ERR ", 0) == 0
+                                ? reply.substr(4)
+                                : (reply.empty() ? "no reply" : reply);
+    EmitTunnelEvent(false, 0, session,
+                    "tunnel-privileged-setup-failed: " + why);
+    g_async_bringing.store(false);
+    return;
+  }
+
+  // zeptun adopts the pre-created, VERIFIED TUN fd (configure=false,
+  // auto_route=false — the helper already did the privileged half).
+  bool ok = false;
+  std::string fail_reason;
+  {
+    std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+    if (session != 0 && session <= g_tunnel.stopGeneration) {
+      fail_reason = "stale-start";  // a stop landed while the dialog was up
+    } else {
+      const TunnelStartResult res =
+          BringUpZeptun(BuildZeptunTomlFd(port, tcpOnly, fd, socksStrict));
+      if (res.kind == TunnelStartKind::kOk) {
+        g_tunnel.port = port;
+        g_tunnel.tcpOnly = tcpOnly;
+        g_tunnel.session = session;
+        if (session > g_tunnel.liveSession) g_tunnel.liveSession = session;
+        ok = true;
+      } else {
+        fail_reason = res.reason;
+      }
+    }
+  }
+  if (ok) {
+    {
+      std::lock_guard<std::mutex> lock(g_helper_mutex);
+      g_helper.tun_fd = fd;  // ours to close on stop (zeptun .fd never owns)
+    }
+    HelperLog(
+        HelperLogLine("tunnel: up (helper fd adopted, zeptun running)"));
+    // v4.40 — the system-proxy companion on the helper path too (the
+    // same round-14 decree; see StartTunnel).
+    {
+      const std::string proxy_err = SetSystemProxy(port);
+      if (!proxy_err.empty()) {
+        HelperLog(HelperLogLine("system-proxy: NOT set (" + proxy_err +
+                                ") — the tunnel still works"));
+      } else {
+        HelperLog(HelperLogLine(
+            "system-proxy: OS proxy -> socks5://127.0.0.1:" +
+            std::to_string(port) + " (restored on stop)"));
+      }
+    }
+    EmitTunnelEvent(true, port, session, "");
+  } else {
+    close(fd);
+    HelperLog(HelperLogLine("tunnel: zeptun failed on the helper fd — " +
+                            fail_reason));
+    EmitTunnelEvent(false, 0, session, fail_reason);
+    StopHelperPair();
+  }
+  g_async_bringing.store(false);
+}
+
+}  // namespace
+
+void StartTunnelAsync(int port, int session, bool tcpOnly, bool socksStrict) {
+  if (g_async_bringing.exchange(true)) {
+    // A bring-up is already in flight (the walk serializes starts, but a
+    // straggler start must never stack a second helper): report it stale.
+    EmitTunnelEvent(false, 0, session, "stale-start");
+    return;
+  }
+  std::thread(HelperBringUpWorker, port, session, tcpOnly, socksStrict)
+      .detach();
+}
+
+TunnelPathProbe VerifyTunnelPath() {
+  TunnelPathProbe out{false, false, 0, ""};
+  // Only meaningful when the helper owns the tunnel. In direct/root mode the
+  // app's own uid is excluded from the TUN, so an in-process probe could
+  // never traverse it — the local SOCKS probe remains the gate there
+  // (documented in LINUX_RUNTIME_AND_TUNNEL_FIX_REPORT.md).
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mutex);
+    if (g_helper.sock < 0 || g_helper.tun_fd < 0) {
+      out.detail = "not attempted: the tunnel is not helper-backed";
+      return out;
+    }
+  }
+  std::string reply;
+  if (!HelperRequest("probe", &reply, nullptr)) {
+    out.detail = reply.empty() ? "the helper did not answer the probe"
+                               : reply.substr(reply.rfind("ERR ", 0) == 0
+                                                  ? 4
+                                                  : 0);
+    return out;
+  }
+  out.attempted = true;
+  if (reply.rfind("OK ", 0) == 0) {
+    const size_t sp = reply.find(' ', 3);
+    out.elapsedMs = strtoll(reply.c_str() + 3, nullptr, 10);
+    out.verified = true;
+    out.detail = sp == std::string::npos ? reply
+                                         : reply.substr(sp + 1);
+    // one line only — the detail is for a UI reason line
+    const size_t nl = out.detail.find('\n');
+    if (nl != std::string::npos) out.detail.resize(nl);
+  } else {
+    out.detail = reply.rfind("ERR ", 0) == 0 ? reply.substr(4) : reply;
+    const size_t nl = out.detail.find('\n');
+    if (nl != std::string::npos) out.detail.resize(nl);
+  }
+  HelperLog(HelperLogLine("verify: " + reply));
+  return out;
+}
+
+#else  // _WIN32
+
+bool TunnelPrivilegeViaHelper() { return false; }
+void SetTunnelEventSink(TunnelEventSink, void*) {}
+void StartTunnelAsync(int, int, bool, bool) {}
+TunnelPathProbe VerifyTunnelPath() {
+  return TunnelPathProbe{false, false, 0,
+                         "not attempted: helper is Linux-only"};
+}
+
+#endif  // !_WIN32
+
+int StopTunnel() {
+  std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+  if (g_tunnel.liveSession > g_tunnel.stopGeneration) {
+    g_tunnel.stopGeneration = g_tunnel.liveSession;
+  }
+#ifndef _WIN32
+  g_async_stop_gen.store(g_tunnel.stopGeneration);  // cancel an in-flight bring-up
+#endif
+  Zeptun* engine = g_tunnel.engine;
+  g_tunnel.engine = nullptr;
+  g_tunnel.up = false;
+  if (engine) {
+    if (g_zeptun.stop) g_zeptun.stop(engine);  // idempotent by bridge design
+    if (g_zeptun.destroy) g_zeptun.destroy(engine);
+  }
+#ifndef _WIN32
+  // The helper pair goes down too (routes/rules/resolved reverted; the
+  // helper exits on the socket close — EOF is its teardown trigger).
+  StopHelperPair();
+  HelperLog(HelperLogLine("tunnel: down (user stop)"));
+#endif
+  // v4.40 — the system-proxy companion goes down with the tunnel: the
+  // user's own pre-session OS proxy state is restored (the backup file was
+  // written at set time; SystemProxyHygiene covers a crashed session).
+  // r31 — only when a backup exists, i.e. only when THIS app set the proxy:
+  // a stop without a set (quit while disconnected, a straggler stop) used
+  // to run the "nothing saved" branch and switch the user's own proxy off.
+  if (SystemProxyBackupExists()) {
+    const std::string proxy_err = ClearSystemProxy();
+    if (!proxy_err.empty()) {
+      fprintf(stderr, "system-proxy: restore failed (err=\"%s\")\n",
+              proxy_err.c_str());
+    }
+  }
+  return g_tunnel.session;
+}
+
+TunnelCounters ReadTunnelCounters() {
+  std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+  TunnelCounters out{false, 0, -1, -1};
+  if (!g_tunnel.up || g_tunnel.engine == nullptr) return out;
+  ZeptunStats stats{};
+  if (g_zeptun.stats && g_zeptun.stats(g_tunnel.engine, &stats) == ZEPTUN_OK) {
+    out.running = true;
+    out.port = g_tunnel.port;
+    // include/zeptun.h field order: 0 rx_packets, 1 rx_bytes, 2 tx_packets,
+    // 3 tx_bytes — TUN rx = upload, TUN tx = download (the Kotlin mapping).
+    out.rxBytes = static_cast<int64_t>(stats.rx_bytes);
+    out.txBytes = static_cast<int64_t>(stats.tx_bytes);
+#ifdef _WIN32
+    // r32 (item 10) — the system-proxy FRONT's bytes: browsers / Telegram
+    // reach the core over loopback (never through the TUN), so the TUN
+    // counters alone missed them. The two paths are disjoint (a proxied
+    // flow never enters the TUN; a tunneled flow never touches the front),
+    // so the sum never double counts. Front up = upload (TUN rx side),
+    // front down = download (TUN tx side); both reset per session.
+    int64_t front_up = 0;
+    int64_t front_down = 0;
+    winnet::ProxyFrontCounters(&front_up, &front_down);
+    out.rxBytes += front_up;
+    out.txBytes += front_down;
+#endif
+  }
+  return out;
+}
+
+#ifndef _WIN32
+// ---- v4.39: the Linux root-from-start model + the system integration ----
+
+namespace {
+
+bool WriteFileIfChanged(const std::string& path, const std::string& data) {
+  bool same = false;
+  FILE* f = FileOpen(path, "rb");
+  if (f != nullptr) {
+    std::string existing(data.size(), '\0');
+    const size_t got = fread(&existing[0], 1, existing.size(), f);
+    existing.resize(got);
+    same = got == data.size() && existing == data;
+    fclose(f);
+  }
+  if (same) return true;  // idempotent: no churn on every root launch
+  f = FileOpen(path, "wb");
+  if (f == nullptr) return false;
+  const size_t wrote = fwrite(data.data(), 1, data.size(), f);
+  fclose(f);
+  return wrote == data.size();
+}
+
+bool ReadAllBytes(const std::string& path, std::string* out) {
+  FILE* f = FileOpen(path, "rb");
+  if (f == nullptr) return false;
+  char buf[8192];
+  for (;;) {
+    const size_t n = fread(buf, 1, sizeof(buf), f);
+    if (n == 0) break;
+    out->append(buf, n);
+  }
+  fclose(f);
+  return !out->empty();
+}
+
+}  // namespace
+
+bool ElevateAtStartup(int* exit_code) {
+  *exit_code = 0;
+  if (geteuid() == 0) return false;  // already root (sudo / the menu entry)
+  // v1.0.1 — never inside a Flatpak: the host cannot exec the sandbox's
+  // /app tree, so the pkexec relaunch would only fail; the tunnel mode
+  // uses the host helper bridge instead (EnsureHelperInstalled).
+  if (InFlatpakSandbox()) return false;
+  // The loop guard doubles as the user's escape hatch: the elevated side
+  // sets it (so the root instance never re-prompts), and anyone can plant
+  // it to force the unprivileged mode on purpose.
+  if (getenv("ZEDVPN_ELEVATION_ATTEMPT") != nullptr) return false;
+  // Headless / CI launches (the desktop-smoke Xvfb boot) must never sit on
+  // a polkit prompt: only ask when a real session marked the environment.
+  // CI=true covers every hosted-runner environment explicitly — the smoke
+  // gate stays deterministic even if an image ever sets XDG_CURRENT_DESKTOP.
+  if (getenv("CI") != nullptr) return false;
+  const char* const desktop = getenv("XDG_CURRENT_DESKTOP");
+  const char* const session = getenv("DESKTOP_SESSION");
+  const bool interactive = (desktop != nullptr && *desktop != 0) ||
+                           (session != nullptr && *session != 0);
+  if (!interactive) return false;
+  const char* pkexec =
+      access("/usr/bin/pkexec", X_OK) == 0
+          ? "/usr/bin/pkexec"
+          : (access("/bin/pkexec", X_OK) == 0 ? "/bin/pkexec" : nullptr);
+  if (pkexec == nullptr) return false;  // no polkit — the v4.37 helper path stays
+  const char* const env_exe =
+      access("/usr/bin/env", X_OK) == 0 ? "/usr/bin/env" : "/bin/env";
+  if (access(env_exe, X_OK) != 0) return false;
+
+  // The session plumbing the elevated instance needs to reach the user's
+  // display. Everything else (HOME, XDG_DATA_HOME) deliberately re-roots:
+  // the root instance's app data lives under /root, never inside the
+  // invoking user's directories — root-owned files there would break the
+  // unprivileged fallback's own writes.
+  std::vector<std::string> pass;
+  const char* const kSessionVars[] = {
+      "DISPLAY",         "WAYLAND_DISPLAY", "XAUTHORITY",
+      "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+      "DESKTOP_SESSION", "DBUS_SESSION_BUS_ADDRESS", "LANG",
+  };
+  for (const char* name : kSessionVars) {
+    const char* const value = getenv(name);
+    if (value != nullptr && *value != 0) {
+      pass.push_back(std::string(name) + "=" + value);
+    }
+  }
+  pass.push_back("ZEDVPN_ELEVATION_ATTEMPT=1");
+
+  const std::string self = ExePath();
+  if (self.empty() || access(self.c_str(), X_OK) != 0) return false;
+
+  std::vector<char*> argv;
+  argv.push_back(const_cast<char*>("pkexec"));
+  argv.push_back(const_cast<char*>(env_exe));
+  for (const std::string& kv : pass) {
+    argv.push_back(const_cast<char*>(kv.c_str()));
+  }
+  argv.push_back(const_cast<char*>(self.c_str()));
+  argv.push_back(nullptr);
+
+  pid_t pid = -1;
+  if (posix_spawn(&pid, pkexec, nullptr, nullptr, argv.data(), environ) != 0) {
+    return false;
+  }
+  // The user may sit on the password prompt for a while (the walk's Linux
+  // permission-budget twin); the cap cancels instead of hanging forever.
+  const int kElevateWaitMs = 300000;
+  int status = 0;
+  bool ran = false;
+  for (int waited = 0; waited < kElevateWaitMs; waited += 100) {
+    if (waitpid(pid, &status, WNOHANG) == pid) {
+      ran = true;
+      break;
+    }
+    usleep(100 * 1000);
+  }
+  if (!ran) {
+    kill(pid, SIGTERM);
+    waitpid(pid, &status, 0);
+    return false;
+  }
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    *exit_code = 0;  // the elevated session ran to completion
+    return true;
+  }
+  // Declined (126) / no agent (127) / the root instance exited nonzero:
+  // fall through in THIS process as the unprivileged app — the v4.37
+  // helper path remains available for tunnels.
+  return false;
+}
+
+void EnsureDesktopIntegration() {
+  if (geteuid() != 0) return;  // only the root instance writes /usr/share
+  const DesktopPaths& p = Paths();
+  const std::string icon_src = p.exeDir + "/zedvpn-icon.png";
+  const std::string hicolor_dir = "/usr/share/icons/hicolor/256x256/apps";
+  const std::string hicolor_icon =
+      hicolor_dir + "/com.zedvpn.app.png";
+  const std::string desktop_path =
+      "/usr/share/applications/com.zedvpn.app.desktop";
+
+  // 1. the hicolor app icon — the owner's mark on white (the menu/grid
+  //    face; the tray keeps the transparent mark, shipped as the bundle's
+  //    zedvpn-tray.png).
+  bool icon_ok = false;
+  std::string icon_bytes;
+  if (ReadAllBytes(icon_src, &icon_bytes)) {
+    MkDirAll(hicolor_dir);
+    icon_ok = WriteFileIfChanged(hicolor_icon, icon_bytes);
+  }
+
+  // 2. the menu entry — Exec always points at THIS bundle's current
+  //    location, so a moved bundle self-heals on its next root launch.
+  const std::string entry =
+      "[Desktop Entry]\n"
+      "Type=Application\n"
+      "Name=Zed VPN\n"
+      "Exec=" + p.exeDir + "/zedvpn\n"
+      "Icon=com.zedvpn.app\n"
+      "Terminal=false\n"
+      "Categories=Network;\n"
+      "StartupWMClass=com.zedvpn.app\n";
+  MkDirAll("/usr/share/applications");
+  const bool entry_ok = WriteFileIfChanged(desktop_path, entry);
+
+  if (!icon_ok || !entry_ok) {
+    // Best effort by decree: a read-only /usr (immutable ostree) or a
+    // missing bundle icon must never block the launch — the outcome lands
+    // in the captured core log for the settings page.
+    fprintf(stderr,
+            "desktop-integration: icon_ok=%d entry_ok=%d (best effort; "
+            "the app runs regardless)\n",
+            icon_ok ? 1 : 0, entry_ok ? 1 : 0);
+  }
+}
+
+#else  // _WIN32
+
+bool ElevateAtStartup(int*) { return false; }  // the exe manifest already carries requireAdministrator
+void EnsureDesktopIntegration() {}             // Windows uses embedded resources
+
+#endif  // !_WIN32
+
+// ---------------------------------------------------------------------------
+// v4.40 — the SYSTEM-PROXY COMPANION of the tunnel mode (owner round 14:
+// «وقتی حالت تونل فعاله ... علاوه بر این که تونل فعال میشه پروکسی سیستم هم
+// ست بشه تا مرورگر ها و برنامه هایی که پروکسی فقط ساپورت میکنن تونل بشن»).
+//
+// While the whole-device tunnel is up, the core's local SOCKS5 listener is
+// ALREADY reachable on 127.0.0.1:<port> — pointing the OS proxy at it routes
+// every proxy-aware application (browsers first) through the very same
+// tunnel, so proxy-only apps no longer leak around the TUN.
+//
+//  * SetSystemProxy(port): saves the OS's previous proxy state to
+//    <filesDir>/system-proxy-backup.txt, then points the OS at
+//    socks5://127.0.0.1:<port>.
+//  * ClearSystemProxy(): restores the saved state (or disables the proxy
+//    when nothing was saved).
+//  * SystemProxyHygiene(): called at EVERY process start — if a previous
+//    session crashed while the proxy was set (the backup file survived),
+//    the state is restored right there, before the UI even comes up.
+//
+// v1.0.1 — the LINUX MULTI-BACKEND round (the owner's Linux decree: every
+// major desktop, not only GNOME). The Linux side now writes EVERY backend
+// it can resolve, saving each one's prior state in the same backup file
+// under its own `backend=` section:
+//   * gsettings (org.gnome.system.proxy) — GNOME/Cinnamon/MATE/Budgie and
+//     Firefox wherever the schema is installed; inside a Flatpak the call
+//     itself runs on the HOST through flatpak-spawn (v1.0.2 — the sandbox's
+//     own gsettings can never write the host's dconf; see GSettings below);
+//   * kioslaverc [Proxy Settings] via kwriteconfig6/kwriteconfig5 — KDE
+//     Plasma 5/6 (Firefox's nsUnixSystemProxySettings and Chromium's
+//     proxy_config_service_linux.cc parse exactly these keys under
+//     Plasma; the value format is the Qv2ray-proven "socks://<host> <port>").
+//     Inside a Flatpak the tools run on the HOST through flatpak-spawn.
+// A desktop with NEITHER backend keeps the tunnel — only the companion is
+// missing (the honest error names what was tried).
+//
+// Honest-failure discipline: every function returns an error string (empty
+// = success) which the glue layer logs into the core log.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string ProxyBackupPath() { return Paths().filesDir + "/system-proxy-backup.txt"; }
+
+bool ProxyFileRead(const std::string& path, std::string* out) {
+  FILE* f = FileOpen(path, "rb");
+  if (f == nullptr) return false;
+  std::string data;
+  char buf[4096];
+  size_t got;
+  while ((got = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, got);
+  fclose(f);
+  *out = data;
+  return true;
+}
+
+bool ProxyFileWrite(const std::string& path, const std::string& data) {
+  FILE* f = FileOpen(path, "wb");
+  if (f == nullptr) return false;
+  const size_t wrote = fwrite(data.data(), 1, data.size(), f);
+  fclose(f);
+  return wrote == data.size();
+}
+
+#ifdef _WIN32
+
+// The WinInet proxy (the setting Chrome/Edge/FollowSystem read):
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings.
+constexpr wchar_t kInetSettingsKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
+bool RegReadString(HKEY key, const wchar_t* name, std::string* out) {
+  DWORD type = 0, size = 0;
+  if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) !=
+          ERROR_SUCCESS ||
+      (type != REG_SZ && type != REG_EXPAND_SZ) || size == 0 || size > 8192) {
+    return false;
+  }
+  std::wstring wide(size / sizeof(wchar_t), L'\0');
+  if (RegQueryValueExW(key, name, nullptr, &type,
+                       reinterpret_cast<LPBYTE>(&wide[0]), &size) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  wide.resize(size / sizeof(wchar_t));
+  while (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+  *out = WideToUtf8(wide.c_str(), wide.size());
+  return true;
+}
+
+bool RegWriteString(HKEY key, const wchar_t* name, const std::string& value) {
+  const std::wstring wide = Utf8ToWide(value);
+  return RegSetValueExW(key, name, 0, REG_SZ,
+                        reinterpret_cast<const BYTE*>(wide.c_str()),
+                        static_cast<DWORD>((wide.size() + 1) *
+                                           sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+bool RegReadDword(HKEY key, const wchar_t* name, DWORD* out) {
+  DWORD type = 0, size = sizeof(DWORD);
+  return RegQueryValueExW(key, name, nullptr, &type,
+                          reinterpret_cast<LPBYTE>(out), &size) ==
+             ERROR_SUCCESS &&
+         type == REG_DWORD;
+}
+
+bool RegWriteDword(HKEY key, const wchar_t* name, DWORD value) {
+  return RegSetValueExW(key, name, 0, REG_DWORD,
+                        reinterpret_cast<const BYTE*>(&value),
+                        sizeof(value)) == ERROR_SUCCESS;
+}
+
+void NotifyWininetSettingsChanged() {
+  InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+  InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+}
+
+// v4.40 v1 backup format (still restored — a v1 file may survive an
+// upgrade):  enable=<0|1>\nserver=<raw ProxyServer value>\n
+bool WinProxyApplySavedV1(HKEY key, const std::string& saved) {
+  DWORD enable = 0;
+  std::string server;
+  size_t e = saved.find("enable="), s = saved.find("server=");
+  if (e == std::string::npos || s == std::string::npos) return false;
+  enable = static_cast<DWORD>(atoi(saved.c_str() + e + 7));
+  server = saved.substr(s + 7);
+  const size_t nl = server.find('\n');
+  if (nl != std::string::npos) server.resize(nl);
+  while (!server.empty() && server.back() == '\r') server.pop_back();
+  const bool ok = RegWriteDword(key, L"ProxyEnable", enable) &&
+                  (server.empty() ? true
+                                  : RegWriteString(key, L"ProxyServer", server));
+  NotifyWininetSettingsChanged();
+  return ok;
+}
+
+// ---- r31: the PAC-based companion (see windows_net.h for WHY) ----------
+//
+// WinInet keeps the live proxy configuration in the per-connection blob
+// (Connections\DefaultConnectionSettings) that Chromium and WinHTTP read;
+// the v4.40 code wrote only the ProxyEnable/ProxyServer registry values,
+// which Firefox reads but the per-connection readers may not. The r31
+// companion goes through INTERNET_OPTION_PER_CONNECTION_OPTION (the
+// documented API, which updates both) AND mirrors the registry values.
+
+struct WinProxyState {
+  DWORD flags = PROXY_TYPE_DIRECT;
+  std::string server;
+  std::string bypass;
+  std::string autoconfig;
+};
+
+std::string TakeGlobalWide(LPWSTR p) {
+  if (p == nullptr) return std::string();
+  const std::string out = WideToUtf8(p, wcslen(p));
+  GlobalFree(p);
+  return out;
+}
+
+bool WinProxyQuery(WinProxyState* st) {
+  INTERNET_PER_CONN_OPTIONW opts[4] = {};
+  opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
+  opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+  opts[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+  opts[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+  INTERNET_PER_CONN_OPTION_LISTW list = {};
+  list.dwSize = sizeof(list);
+  list.pszConnection = nullptr;  // the LAN connection
+  list.dwOptionCount = 4;
+  list.pOptions = opts;
+  DWORD size = sizeof(list);
+  if (!InternetQueryOptionW(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION,
+                            &list, &size)) {
+    return false;
+  }
+  st->flags = opts[0].Value.dwValue;
+  st->server = TakeGlobalWide(opts[1].Value.pszValue);
+  st->bypass = TakeGlobalWide(opts[2].Value.pszValue);
+  st->autoconfig = TakeGlobalWide(opts[3].Value.pszValue);
+  return true;
+}
+
+bool WinProxyApply(const WinProxyState& st) {
+  std::wstring server = Utf8ToWide(st.server);
+  std::wstring bypass = Utf8ToWide(st.bypass);
+  std::wstring autoconfig = Utf8ToWide(st.autoconfig);
+  INTERNET_PER_CONN_OPTIONW opts[4] = {};
+  opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
+  opts[0].Value.dwValue = st.flags;
+  opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+  opts[1].Value.pszValue = &server[0];
+  opts[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+  opts[2].Value.pszValue = &bypass[0];
+  opts[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+  opts[3].Value.pszValue = &autoconfig[0];
+  INTERNET_PER_CONN_OPTION_LISTW list = {};
+  list.dwSize = sizeof(list);
+  list.pszConnection = nullptr;
+  list.dwOptionCount = 4;
+  list.pOptions = opts;
+  const bool ok = InternetSetOptionW(nullptr,
+                                     INTERNET_OPTION_PER_CONNECTION_OPTION,
+                                     &list, sizeof(list)) != FALSE;
+  NotifyWininetSettingsChanged();
+  return ok;
+}
+
+std::string BackupField(const std::string& saved, const std::string& name) {
+  const std::string tag = "\n" + name + "=";
+  const std::string text = "\n" + saved;
+  const size_t at = text.find(tag);
+  if (at == std::string::npos) return std::string();
+  const size_t from = at + tag.size();
+  size_t to = text.find('\n', from);
+  if (to == std::string::npos) to = text.size();
+  std::string v = text.substr(from, to - from);
+  while (!v.empty() && v.back() == '\r') v.pop_back();
+  return v;
+}
+
+// Writes the v2 backup ONCE per session: a second set (a port change
+// restart) must never overwrite the user's own state with ours.
+bool WinProxySaveBackupV2(HKEY key) {
+  std::string existing;
+  if (ProxyFileRead(ProxyBackupPath(), &existing)) return true;
+  WinProxyState st;
+  if (!WinProxyQuery(&st)) {
+    st = WinProxyState();
+  }
+  DWORD enable = 0;
+  RegReadDword(key, L"ProxyEnable", &enable);
+  std::string reg_server, reg_autoconfig, reg_override;
+  RegReadString(key, L"ProxyServer", &reg_server);
+  RegReadString(key, L"AutoConfigURL", &reg_autoconfig);
+  RegReadString(key, L"ProxyOverride", &reg_override);
+  return ProxyFileWrite(
+      ProxyBackupPath(),
+      "format=2\nflags=" + std::to_string(st.flags) + "\nserver=" + st.server +
+          "\nbypass=" + st.bypass + "\nautoconfig=" + st.autoconfig +
+          "\nenable=" + std::to_string(enable) + "\nregserver=" + reg_server +
+          "\nregautoconfig=" + reg_autoconfig + "\nregoverride=" +
+          reg_override + "\nhasoverride=" + (reg_override.empty() ? "0" : "1") +
+          "\n");
+}
+
+bool IsOurAutoConfig(const std::string& url) {
+  return url.find("127.0.0.1") != std::string::npos &&
+         url.find("/zedvpn.pac") != std::string::npos;
+}
+
+// r32 — the manual server string the front publishes (http + https on the
+// front; WinINet/WinHTTP readers that never run a PAC use it).
+std::string FrontServerString(int front) {
+  const std::string f = "127.0.0.1:" + std::to_string(front);
+  return "http=" + f + ";https=" + f;
+}
+
+bool IsOurServerString(const std::string& v) {
+  return v.rfind("http=127.0.0.1:", 0) == 0 &&
+         v.find(";https=127.0.0.1:") != std::string::npos;
+}
+
+// The PAC URL's cache-buster: bumped on every (re)apply so a routing change
+// while connected is re-fetched by every PAC engine at once.
+std::atomic<int> g_pac_version{0};
+
+
+#else  // !_WIN32 — the multi-backend system proxy (v1.0.1)
+
+// v1.0.2 — the gsettings host discipline. Two boundaries can sit between
+// this process and the org.gnome.system.proxy the desktop actually reads:
+//
+//  * FLATPAK: inside the sandbox the runtime's own gsettings can NEVER
+//    write the desktop's proxy — flatpak's D-Bus filtering confines
+//    sandboxed dconf writers to the app-scoped database (the v1.0.1
+//    dconf-grant trio proved it on a real GNOME host: every write exited
+//    0 and vanished, the host's settings never moved, not even an
+//    app-scoped dconf file appeared). Every gsettings call therefore runs
+//    the HOST's gsettings as the session user through `flatpak-spawn
+//    --host` — the very bridge the tunnel helper (pkexec) and the KDE
+//    tools already cross.
+//  * THE NATIVE ELEVATED INSTANCE (v4.39 root-from-start): as root the
+//    dconf READ path would resolve against /root's databases — pin HOME
+//    and XDG_CONFIG_HOME to the DESKTOP session user's home so the backup
+//    captures the state the user's desktop actually had.
+
+// A value about to be interpolated into a single-quoted shell argument
+// (the backup file's contents are NOT trusted input): quotes, backslashes
+// and control characters would break out of the quoting.
+std::string SanitizeProxyValue(const std::string& v) {
+  std::string out;
+  for (const char c : v) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if ((u >= 0x20 && u < 0x7f) || u >= 0x80) {
+      if (c != '\'' && c != '\\') out += c;
+    }
+  }
+  return out;
+}
+
+// The v4.39 elevated instance runs as root, where the config tools would
+// target /root/.config — pin HOME to the DESKTOP session user's home so
+// the writes land in the config the desktop actually reads (the same
+// SUDO_USER discipline as the autostart entry, plus the /run/user/<uid>
+// fallback the forwarded XDG_RUNTIME_DIR carries). Shared by the gsettings
+// and KDE backends.
+std::string ElevatedHomePrefix() {
+  if (geteuid() != 0) return std::string();
+  std::string home;
+  const char* sudo_user = getenv("SUDO_USER");
+  if (sudo_user != nullptr && sudo_user[0] != '\0') {
+    const passwd* pw = getpwnam(sudo_user);
+    if (pw != nullptr && pw->pw_dir != nullptr) home = pw->pw_dir;
+  }
+  if (home.empty()) {
+    const char* xdg = getenv("XDG_RUNTIME_DIR");  // /run/user/<uid>
+    if (xdg != nullptr) {
+      const std::string xdg_dir(xdg);
+      const size_t slash = xdg_dir.rfind('/');
+      if (slash != std::string::npos) {
+        const long uid = strtol(xdg_dir.c_str() + slash + 1, nullptr, 10);
+        if (uid > 0) {
+          const passwd* pw = getpwuid(static_cast<uid_t>(uid));
+          if (pw != nullptr && pw->pw_dir != nullptr) home = pw->pw_dir;
+        }
+      }
+    }
+  }
+  if (home.empty()) return std::string();
+  const std::string safe = SanitizeProxyValue(home);
+  return "HOME='" + safe + "' XDG_CONFIG_HOME='" + safe + "/.config' ";
+}
+
+// The flatpak-spawn prefix every gsettings invocation goes through inside
+// the sandbox. --clear-env + an explicitly rebuilt environment: the
+// sandbox's own XDG_* (the app-scoped config paths, the runtime's schema
+// dirs) and its private session-bus address must NOT leak into the host
+// side — the host gsettings' schema lookup, its dconf read path and its
+// session bus must all resolve against the HOST. The bus address is
+// rebuilt as the standard user bus (unix:path=$XDG_RUNTIME_DIR/bus — the
+// same socket on both sides of the sandbox), exactly like the tunnel
+// helper bridge in StartHelper. (flatpak-spawn forwards the CALLING —
+// sandbox — environment to the host command by default; --clear-env is
+// what makes the explicit rebuild the whole truth.)
+std::string FlatpakHostGSettingsPrefix() {
+  std::string xdg;
+  const char* xdg_env = getenv("XDG_RUNTIME_DIR");
+  if (xdg_env != nullptr && *xdg_env != 0) xdg = xdg_env;
+  if (xdg.empty()) {
+    xdg = "/run/user/" + std::to_string(static_cast<long>(getuid()));
+  }
+  std::string home;
+  const passwd* pw = getpwuid(getuid());
+  if (pw != nullptr && pw->pw_dir != nullptr) home = pw->pw_dir;
+  if (home.empty()) {
+    const char* home_env = getenv("HOME");
+    if (home_env != nullptr) home = home_env;
+  }
+  std::string lang = "C.UTF-8";
+  const char* lang_env = getenv("LANG");
+  if (lang_env != nullptr && *lang_env != 0) lang = lang_env;
+  const std::string safe_xdg = SanitizeProxyValue(xdg);
+  const std::string safe_home = SanitizeProxyValue(home);
+  std::string prefix =
+      "flatpak-spawn --host --clear-env "
+      "--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  if (!safe_home.empty()) {
+    prefix += " --env=HOME='" + safe_home + "' --env=XDG_CONFIG_HOME='" +
+              safe_home + "/.config'";
+  }
+  prefix += " --env=XDG_RUNTIME_DIR='" + safe_xdg +
+            "' --env=DBUS_SESSION_BUS_ADDRESS='unix:path=" + safe_xdg +
+            "/bus'";
+  if (!lang.empty()) {
+    prefix += " --env=LANG='" + SanitizeProxyValue(lang) + "'";
+  }
+  return prefix + " ";
+}
+
+std::string GSettings(const std::string& args, bool* ok) {
+  if (InFlatpakSandbox()) {
+    return RunCapture(FlatpakHostGSettingsPrefix() + "gsettings " + args, ok);
+  }
+  return RunCapture(ElevatedHomePrefix() + "gsettings " + args, ok);
+}
+
+bool GSettingsAvailable() {
+  bool ok = false;
+  GSettings("get org.gnome.system.proxy mode", &ok);
+  return ok;
+}
+
+std::string GSettingsTrim(const std::string& v) {
+  std::string s = v;
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+    s.pop_back();
+  // strip the single quotes gsettings get wraps values in
+  if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'')
+    s = s.substr(1, s.size() - 2);
+  return s;
+}
+
+// ---- v1.0.1: the KDE Plasma backend (kioslaverc [Proxy Settings]) --------
+// Firefox (nsUnixSystemProxySettings) and Chromium
+// (proxy_config_service_linux.cc) parse exactly these keys under a Plasma
+// session; the value format is the Qv2ray-proven "socks://<host> <port>".
+// kwriteconfig6/kreadconfig6 for Plasma 6, the *5 pair for Plasma 5.
+// (ElevatedHomePrefix — the root-instance HOME pinning — now lives beside
+// GSettings above, shared by both backends since v1.0.2.)
+
+// The prefix every KDE tool invocation goes through: inside a Flatpak the
+// tools are not in the runtime — `flatpak-spawn --host` runs the HOST's
+// tool as the user (org.freedesktop.Flatpak is granted by the manifest).
+std::string KdeToolPrefix() {
+  return InFlatpakSandbox() ? "flatpak-spawn --host " : std::string();
+}
+
+bool KdeWrite(const std::string& key, const std::string& value) {
+  const std::string prefix = ElevatedHomePrefix() + KdeToolPrefix();
+  const std::string k = SanitizeProxyValue(key);
+  const std::string v = SanitizeProxyValue(value);
+  bool ok = false;
+  for (const char* tool : {"kwriteconfig6", "kwriteconfig5"}) {
+    RunCapture(prefix + tool +
+                   " --file kioslaverc --group 'Proxy Settings' --key '" + k +
+                   "' '" + v + "'",
+               &ok);
+    if (ok) return true;
+  }
+  return false;
+}
+
+std::string KdeRead(const std::string& key, const std::string& fallback) {
+  const std::string prefix = ElevatedHomePrefix() + KdeToolPrefix();
+  const std::string k = SanitizeProxyValue(key);
+  bool ok = false;
+  for (const char* tool : {"kreadconfig6", "kreadconfig5"}) {
+    std::string out =
+        RunCapture(prefix + tool +
+                       " --file kioslaverc --group 'Proxy Settings' --key '" + k +
+                       "' --default '" + SanitizeProxyValue(fallback) + "'",
+                   &ok);
+    if (ok) {
+      while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+      }
+      return out;
+    }
+  }
+  return fallback;
+}
+
+// KDE reads kioslaverc only under a Plasma session — on any other desktop
+// the file would sit unread forever, so the backend is gated on the session
+// hint (and on the tool actually resolving, locally or on the host).
+bool KdeBackendAvailable() {
+  const char* const desktop = getenv("XDG_CURRENT_DESKTOP");
+  const char* const session = getenv("DESKTOP_SESSION");
+  const std::string d = desktop != nullptr ? desktop : "";
+  const std::string s = session != nullptr ? session : "";
+  const bool plasma = d.find("KDE") != std::string::npos ||
+                      d.find("Plasma") != std::string::npos ||
+                      s.find("plasma") != std::string::npos ||
+                      getenv("KDE_SESSION_VERSION") != nullptr;
+  if (!plasma) return false;
+  const std::string prefix = KdeToolPrefix();
+  bool ok = false;
+  for (const char* tool : {"kreadconfig6", "kreadconfig5"}) {
+    RunCapture(prefix + tool +
+                   " --file kioslaverc --group 'Proxy Settings' --key "
+                   "ProxyType --default 0",
+               &ok);
+    if (ok) return true;
+  }
+  return false;
+}
+
+#endif  // !_WIN32
+
+}  // namespace
+
+std::string SetSystemProxy(int port) {
+  if (port <= 0 || port > 65535) return "invalid port";
+#ifdef _WIN32
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kInetSettingsKey, 0, KEY_READ | KEY_WRITE,
+                    &key) != ERROR_SUCCESS) {
+    return "cannot open the Internet Settings registry key";
+  }
+  std::string err;
+  do {
+    if (!WinProxySaveBackupV2(key)) {
+      err = "cannot write the proxy backup file";
+      break;
+    }
+    // r32 (items 10 + 12) — the OS proxy points at the FRONT, not at the
+    // core's SOCKS5 listener: WinHTTP (and every Qt app on it — Telegram
+    // Desktop's "system proxy") has no SOCKS at all, so the r31 PAC's lone
+    // `SOCKS5` entry left them unproxied. The front speaks HTTP CONNECT /
+    // absolute-form AND SOCKS5, and counts what it carries.
+    std::string front_err;
+    const int front = winnet::ProxyFrontStart(port, &front_err);
+    if (front <= 0) {
+      err = "the system-proxy front did not start: " + front_err;
+      break;
+    }
+    std::string pac_err;
+    const int pac_port = winnet::PacServerStart(front, &pac_err);
+    if (pac_port <= 0) {
+      err = "the PAC server did not start: " + pac_err;
+      break;
+    }
+    // r31 — an auto-config URL (Chromium reads a manual `socks=` as SOCKS4).
+    // The query string changes with the port AND with every re-apply so
+    // every PAC cache (Chromium keeps one per URL) re-fetches.
+    const std::string url = "http://127.0.0.1:" + std::to_string(pac_port) +
+                            "/zedvpn.pac?front=" + std::to_string(front) +
+                            "&v=" + std::to_string(++g_pac_version);
+    const std::vector<std::string> direct = winnet::PacDirectSuffixes();
+    WinProxyState st;
+    st.flags = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL;
+    st.autoconfig = url;
+    // r32 — the manual entries too (the PAC wins wherever it is read;
+    // apps that only read ProxyServer get the front's HTTP side), with the
+    // local ranges + the [direct] suffixes bypassed.
+    st.server = FrontServerString(front);
+    st.bypass = BuildProxyBypassList(direct, 256);
+    const bool api_ok = WinProxyApply(st);
+    // Mirror into the registry values Firefox's / the manual readers use.
+    const bool reg_ok = RegWriteString(key, L"AutoConfigURL", url) &&
+                        RegWriteString(key, L"ProxyServer", st.server) &&
+                        RegWriteString(key, L"ProxyOverride", st.bypass) &&
+                        RegWriteDword(key, L"ProxyEnable", 1);
+    NotifyWininetSettingsChanged();
+    if (!api_ok && !reg_ok) {
+      err = "cannot write the proxy settings";
+      break;
+    }
+  } while (false);
+  RegCloseKey(key);
+  return err;
+#else
+  // v1.0.1 — save EVERY available backend, then set them all: gsettings
+  // (GNOME family + Firefox wherever the schema exists) and kioslaverc
+  // (KDE Plasma — Firefox/Chromium parse it under Plasma). The backup
+  // carries a backend= header per section; a v1 file (no header) restores
+  // as gsettings.
+  const bool have_gsettings = GSettingsAvailable();
+  const bool have_kde = KdeBackendAvailable();
+  if (!have_gsettings && !have_kde) {
+    return "no supported system-proxy backend on this desktop (neither "
+           "gsettings nor KDE's kwriteconfig is usable)";
+  }
+  std::string backup;
+  bool ok = false;
+  if (have_gsettings) {
+    const std::string mode =
+        GSettingsTrim(GSettings("get org.gnome.system.proxy mode", &ok));
+    const std::string host =
+        GSettingsTrim(GSettings("get org.gnome.system.proxy.socks host", &ok));
+    const std::string port_s =
+        GSettingsTrim(GSettings("get org.gnome.system.proxy.socks port", &ok));
+    backup += "backend=gsettings\nmode=" + mode + "\nsocks-host=" + host +
+              "\nsocks-port=" + port_s + "\n";
+  }
+  if (have_kde) {
+    backup += "backend=kde\nkde-proxy-type=" + KdeRead("ProxyType", "0") +
+              "\nkde-socks-proxy=" + KdeRead("socksProxy", "") + "\n";
+  }
+  if (!ProxyFileWrite(ProxyBackupPath(), backup)) {
+    return "cannot write the proxy backup file";
+  }
+  const std::string p = std::to_string(port);
+  bool all = true;
+  std::string detail;
+  if (have_gsettings) {
+    GSettings("set org.gnome.system.proxy mode 'manual'", &ok); all = all && ok;
+    GSettings("set org.gnome.system.proxy.socks host '127.0.0.1'", &ok); all = all && ok;
+    GSettings("set org.gnome.system.proxy.socks port " + p, &ok); all = all && ok;
+    GSettings("set org.gnome.system.proxy ignore-hosts \"['localhost', '127.0.0.0/8', '::1']\"", &ok); all = all && ok;
+    if (all) {
+      // v1.0.2 — the silent-drop guard (the Flatpak lesson): a dconf write
+      // can vanish WITHOUT an exit status, so the set is only trusted once
+      // a fresh read-back sees it on the desktop that owns the proxy.
+      const std::string rb_mode =
+          GSettingsTrim(GSettings("get org.gnome.system.proxy mode", &ok));
+      const std::string rb_port =
+          GSettingsTrim(GSettings("get org.gnome.system.proxy.socks port", &ok));
+      if (rb_mode != "manual" || rb_port != p) {
+        all = false;
+        detail = " — the gsettings writes did not stick (read back mode='" +
+                 rb_mode + "' socks-port=" + rb_port + ", expected manual/" +
+                 p + ")";
+      }
+    }
+  }
+  if (have_kde) {
+    // Plasma's manual mode: ProxyType=1 + the "socks://<host> <port>"
+    // value Firefox/Chromium parse under a Plasma session.
+    all = all && KdeWrite("ProxyType", "1");
+    all = all && KdeWrite("socksProxy", "socks://127.0.0.1 " + p);
+  }
+  if (!all) return "one of the system-proxy writes failed" + detail +
+                   " (see the core log)";
+  return std::string();
+#endif
+}
+
+std::string ClearSystemProxy() {
+#ifdef _WIN32
+  std::string saved;
+  const bool had = ProxyFileRead(ProxyBackupPath(), &saved);
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kInetSettingsKey, 0, KEY_READ | KEY_WRITE,
+                    &key) != ERROR_SUCCESS) {
+    winnet::PacServerStop();
+    winnet::ProxyFrontStop();
+    return "cannot open the Internet Settings registry key";
+  }
+  std::string err;
+  if (had && BackupField(saved, "format") == "2") {
+    WinProxyState st;
+    st.flags = static_cast<DWORD>(
+        strtoul(BackupField(saved, "flags").c_str(), nullptr, 10));
+    if (st.flags == 0) st.flags = PROXY_TYPE_DIRECT;
+    st.server = BackupField(saved, "server");
+    st.bypass = BackupField(saved, "bypass");
+    st.autoconfig = BackupField(saved, "autoconfig");
+    if (IsOurAutoConfig(st.autoconfig)) {
+      // A crashed earlier session's value can never be the user's own.
+      st.autoconfig.clear();
+      st.flags &= ~static_cast<DWORD>(PROXY_TYPE_AUTO_PROXY_URL);
+    }
+    if (!WinProxyApply(st)) err = "cannot restore the saved proxy options";
+    RegWriteDword(key, L"ProxyEnable",
+                  static_cast<DWORD>(atoi(BackupField(saved, "enable").c_str())));
+    const std::string reg_server = BackupField(saved, "regserver");
+    if (!reg_server.empty()) {
+      RegWriteString(key, L"ProxyServer", reg_server);
+    } else {
+      // r32 — the user had none: drop the front's manual entry.
+      std::string cur;
+      if (RegReadString(key, L"ProxyServer", &cur) && IsOurServerString(cur)) {
+        RegDeleteValueW(key, L"ProxyServer");
+      }
+    }
+    if (BackupField(saved, "hasoverride") == "1") {
+      RegWriteString(key, L"ProxyOverride", BackupField(saved, "regoverride"));
+    } else if (BackupField(saved, "hasoverride") == "0") {
+      RegDeleteValueW(key, L"ProxyOverride");
+    }
+    const std::string reg_auto = BackupField(saved, "regautoconfig");
+    if (reg_auto.empty() || IsOurAutoConfig(reg_auto)) {
+      RegDeleteValueW(key, L"AutoConfigURL");
+    } else {
+      RegWriteString(key, L"AutoConfigURL", reg_auto);
+    }
+  } else if (had) {
+    // A v4.40 (v1) backup: restore it, and drop any auto-config URL of ours.
+    if (!WinProxyApplySavedV1(key, saved)) err = "cannot restore the saved proxy values";
+    std::string current;
+    if (RegReadString(key, L"AutoConfigURL", &current) && IsOurAutoConfig(current)) {
+      RegDeleteValueW(key, L"AutoConfigURL");
+    }
+  } else {
+    // Nothing saved: only undo what is visibly OURS — never touch a proxy
+    // the user configured (the v4.40 code disabled ProxyEnable here).
+    WinProxyState st;
+    if (WinProxyQuery(&st) && IsOurAutoConfig(st.autoconfig)) {
+      st.autoconfig.clear();
+      st.flags &= ~static_cast<DWORD>(PROXY_TYPE_AUTO_PROXY_URL);
+      st.flags |= PROXY_TYPE_DIRECT;
+      WinProxyApply(st);
+    }
+    std::string current;
+    if (RegReadString(key, L"AutoConfigURL", &current) && IsOurAutoConfig(current)) {
+      RegDeleteValueW(key, L"AutoConfigURL");
+    }
+  }
+  NotifyWininetSettingsChanged();
+  RegCloseKey(key);
+  // A stale manual entry of ours (an older/crashed session) never survives.
+  {
+    WinProxyState now;
+    if (WinProxyQuery(&now) && IsOurServerString(now.server)) {
+      now.server.clear();
+      now.flags &= ~static_cast<DWORD>(PROXY_TYPE_PROXY);
+      now.flags |= PROXY_TYPE_DIRECT;
+      WinProxyApply(now);
+    }
+    std::string cur;
+    if (RegReadString(key, L"ProxyServer", &cur) && IsOurServerString(cur)) {
+      RegDeleteValueW(key, L"ProxyServer");
+      RegWriteDword(key, L"ProxyEnable", 0);
+    }
+  }
+  FileRemove(ProxyBackupPath());
+  winnet::PacServerStop();
+  winnet::ProxyFrontStop();
+  return err;
+#else
+  std::string saved;
+  const bool had = ProxyFileRead(ProxyBackupPath(), &saved);
+  bool ok = false;
+  if (had) {
+    // v1.0.1 — restore per backend= section (a file without one is a v1
+    // gsettings backup; its keys restore exactly as before). Values are
+    // sanitized before they reach a shell argument — the backup file is
+    // NOT trusted input.
+    std::string backend = "gsettings";
+    size_t pos = 0;
+    while (pos < saved.size()) {
+      size_t nl = saved.find('\n', pos);
+      if (nl == std::string::npos) nl = saved.size();
+      std::string line = saved.substr(pos, nl - pos);
+      pos = nl + 1;
+      if (line.rfind("backend=", 0) == 0) {
+        backend = SanitizeProxyValue(line.substr(8));
+        continue;
+      }
+      if (backend == "gsettings") {
+        if (line.rfind("mode=", 0) == 0) {
+          GSettings("set org.gnome.system.proxy mode '" +
+                    SanitizeProxyValue(line.substr(5)) + "'", &ok);
+        } else if (line.rfind("socks-host=", 0) == 0) {
+          GSettings("set org.gnome.system.proxy.socks host '" +
+                    SanitizeProxyValue(line.substr(11)) + "'", &ok);
+        } else if (line.rfind("socks-port=", 0) == 0) {
+          GSettings("set org.gnome.system.proxy.socks port " +
+                    SanitizeProxyValue(line.substr(11)), &ok);
+        }
+      } else if (backend == "kde") {
+        if (line.rfind("kde-proxy-type=", 0) == 0) {
+          KdeWrite("ProxyType", SanitizeProxyValue(line.substr(16)));
+        } else if (line.rfind("kde-socks-proxy=", 0) == 0) {
+          KdeWrite("socksProxy", SanitizeProxyValue(line.substr(17)));
+        }
+      }
+    }
+  } else {
+    // Nothing was saved: put every available backend back to 'no proxy'.
+    bool any = false;
+    if (GSettingsAvailable()) {
+      GSettings("set org.gnome.system.proxy mode 'none'", &ok);
+      any = any || ok;
+    }
+    if (KdeBackendAvailable()) {
+      any = KdeWrite("ProxyType", "0") || any;
+    }
+    if (!any) return "no supported system-proxy backend on this desktop";
+  }
+  FileRemove(ProxyBackupPath());
+  return std::string();
+#endif
+}
+
+bool SystemProxyBackupExists() {
+  std::string saved;
+  return ProxyFileRead(ProxyBackupPath(), &saved);
+}
+
+std::string SystemProxyHygiene() {
+#ifdef _WIN32
+  // r32 (item 15) — runs at EVERY process start: an orphaned child core of
+  // a crashed/killed earlier instance must not hold the Psiphon/Tor ports
+  // and data directory hostage.
+  ReapChildCores();
+#endif
+  std::string saved;
+  if (!ProxyFileRead(ProxyBackupPath(), &saved)) return std::string();
+  // A backup file at boot = a previous session died with the proxy set —
+  // restore the user's own state right now.
+  const std::string err = ClearSystemProxy();
+  fprintf(stderr,
+          "system-proxy: restored the pre-session OS proxy state at startup "
+          "(a previous session left it set; err=\"%s\")\n",
+          err.c_str());
+  return err;
+}
+
+// ---- v4.40: the login auto-start (general settings, desktop only) ---------
+
+#ifdef _WIN32
+
+// r31 — the login auto-start moved from the HKCU Run key to a SCHEDULED
+// TASK. zedvpn.exe carries requireAdministrator (Wintun + WFP), and
+// Windows silently skips elevation-requiring Run-key entries at logon
+// (no UAC prompt is ever shown for them) — the v4.40 toggle could never
+// work. A logon task with RunLevel=HighestAvailable starts the app
+// elevated without a prompt. The task XML also clears the battery
+// conditions schtasks.exe would otherwise default to (no start on battery)
+// and the 72-hour execution limit, and runs at normal priority.
+constexpr wchar_t kAutoStartTask[] = L"Zed VPN";
+constexpr wchar_t kRunKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+// Runs `cmdline` hidden and waits (bounded); returns the exit code or -1.
+int RunHidden(const std::wstring& cmdline, DWORD timeout_ms = 20000) {
+  std::wstring mutable_cmd = cmdline;
+  STARTUPINFOW si = {};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi = {};
+  if (!CreateProcessW(nullptr, &mutable_cmd[0], nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    return -1;
+  }
+  DWORD code = static_cast<DWORD>(-1);
+  if (WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_OBJECT_0) {
+    GetExitCodeProcess(pi.hProcess, &code);
+  } else {
+    TerminateProcess(pi.hProcess, 1);
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return static_cast<int>(code);
+}
+
+std::wstring SystemTool(const wchar_t* exe) {
+  wchar_t dir[MAX_PATH] = {};
+  const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+  std::wstring out = n > 0 ? std::wstring(dir, n) : std::wstring(L"C:\\Windows\\System32");
+  return L"\"" + out + L"\\" + exe + L"\"";
+}
+
+std::wstring XmlEscape(const std::wstring& raw) {
+  std::wstring out;
+  for (const wchar_t c : raw) {
+    switch (c) {
+      case L'&': out += L"&amp;"; break;
+      case L'<': out += L"&lt;"; break;
+      case L'>': out += L"&gt;"; break;
+      case L'"': out += L"&quot;"; break;
+      case L'\'': out += L"&apos;"; break;
+      default: out += c;
+    }
+  }
+  return out;
+}
+
+std::wstring EnvW(const wchar_t* name) {
+  wchar_t buf[512] = {};
+  const DWORD n = GetEnvironmentVariableW(name, buf, 512);
+  return (n > 0 && n < 512) ? std::wstring(buf, n) : std::wstring();
+}
+
+void RemoveLegacyRunEntry() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) ==
+      ERROR_SUCCESS) {
+    RegDeleteValueW(key, L"Zed VPN");
+    RegCloseKey(key);
+  }
+}
+
+bool AutoStartIsEnabled() {
+  return RunHidden(SystemTool(L"schtasks.exe") + L" /Query /TN \"" +
+                   kAutoStartTask + L"\"") == 0;
+}
+
+std::string SetAutoStart(bool enabled) {
+  RemoveLegacyRunEntry();  // the v4.40 entry never worked elevated
+  if (!enabled) {
+    const int rc = RunHidden(SystemTool(L"schtasks.exe") + L" /Delete /TN \"" +
+                             kAutoStartTask + L"\" /F");
+    return (rc == 0 || !AutoStartIsEnabled())
+               ? std::string()
+               : "cannot delete the logon task (schtasks rc=" +
+                     std::to_string(rc) + ")";
+  }
+  wchar_t self[32768] = {};
+  const DWORD len = GetModuleFileNameW(nullptr, self, 32767);
+  if (len == 0) return "cannot resolve the executable path";
+  const std::wstring exe(self, len);
+  const std::wstring dir = exe.substr(0, exe.find_last_of(L"\\/"));
+  std::wstring user = EnvW(L"USERNAME");
+  const std::wstring domain = EnvW(L"USERDOMAIN");
+  if (!domain.empty() && !user.empty()) user = domain + L"\\" + user;
+  if (user.empty()) return "cannot resolve the current user name";
+  const std::wstring xml =
+      L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+      L"<Task version=\"1.2\" "
+      L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+      L"  <RegistrationInfo><Description>Zed VPN login start</Description>"
+      L"</RegistrationInfo>\r\n"
+      L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" +
+      XmlEscape(user) +
+      L"</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>\r\n"
+      L"  <Principals><Principal id=\"Author\"><UserId>" + XmlEscape(user) +
+      L"</UserId><LogonType>InteractiveToken</LogonType>"
+      L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+      L"  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+      L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+      L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+      L"<AllowHardTerminate>true</AllowHardTerminate>"
+      L"<StartWhenAvailable>false</StartWhenAvailable>"
+      L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
+      L"<Priority>5</Priority></Settings>\r\n"
+      L"  <Actions Context=\"Author\"><Exec><Command>" + XmlEscape(exe) +
+      L"</Command><Arguments>--autostart</Arguments><WorkingDirectory>" +
+      XmlEscape(dir) + L"</WorkingDirectory></Exec></Actions>\r\n"
+      L"</Task>\r\n";
+  wchar_t tmp_dir[MAX_PATH] = {};
+  if (GetTempPathW(MAX_PATH, tmp_dir) == 0) return "no temp directory";
+  const std::wstring xml_path = std::wstring(tmp_dir) + L"zedvpn-logon-task.xml";
+  FILE* f = _wfopen(xml_path.c_str(), L"wb");
+  if (f == nullptr) return "cannot write the task definition";
+  const unsigned char bom[2] = {0xFF, 0xFE};  // UTF-16LE, as declared
+  fwrite(bom, 1, 2, f);
+  fwrite(xml.data(), sizeof(wchar_t), xml.size(), f);
+  fclose(f);
+  const int rc = RunHidden(SystemTool(L"schtasks.exe") + L" /Create /F /TN \"" +
+                           kAutoStartTask + L"\" /XML \"" + xml_path + L"\"");
+  DeleteFileW(xml_path.c_str());
+  return rc == 0 ? std::string()
+                 : "cannot register the logon task (schtasks rc=" +
+                       std::to_string(rc) + ")";
+}
+
+#else  // Linux: the freedesktop autostart .desktop
+
+std::string AutoStartDesktopPath() {
+  // v4.40 — the app runs ELEVATED on Linux (the v4.39 root-from-start
+  // model), so $HOME is root's — the login autostart must land in the
+  // DESKTOP session user's config. Polkit hands the original user over in
+  // SUDO_USER; without it we fall back to $HOME (a normal-user run).
+  const char* sudo_user = getenv("SUDO_USER");
+  std::string base;
+  if (sudo_user != nullptr && sudo_user[0] != '\0') {
+    const passwd* pw = getpwnam(sudo_user);
+    if (pw != nullptr && pw->pw_dir != nullptr) {
+      base = std::string(pw->pw_dir) + "/.config";
+    }
+  }
+  if (base.empty()) {
+    const char* config = getenv("XDG_CONFIG_HOME");
+    base = (config != nullptr && config[0] != '\0')
+               ? std::string(config)
+               : std::string(getenv("HOME") ? getenv("HOME") : "/root") +
+                     "/.config";
+  }
+  return base + "/autostart/zedvpn.desktop";
+}
+
+bool AutoStartIsEnabled() {
+  std::string data;
+  return ProxyFileRead(AutoStartDesktopPath(), &data);
+}
+
+std::string SetAutoStart(bool enabled) {
+  const std::string path = AutoStartDesktopPath();
+  if (!enabled) {
+    FileRemove(path);
+    return std::string();
+  }
+  const DesktopPaths& p = Paths();
+  const std::string entry =
+      "[Desktop Entry]\n"
+      "Type=Application\n"
+      "Name=Zed VPN\n"
+      "Exec=" + p.exeDir + "/zedvpn\n"
+      "Icon=com.zedvpn.app\n"
+      "Terminal=false\n"
+      "X-GNOME-Autostart-enabled=true\n";
+  std::string dir = path;
+  const size_t slash = dir.rfind('/');
+  if (slash != std::string::npos) {
+    dir.resize(slash);
+    MkDirAll(dir);
+  }
+  return ProxyFileWrite(path, entry) ? std::string()
+                                     : "cannot write " + path;
+}
+
+#endif  // !_WIN32
+
+// ---- r31: lifecycle hygiene + the Windows bypass relay ------------------
+
+void ShutdownCleanup() {
+  // The tunnel (routes, the adapter's DNS, the WFP filters) and the OS proxy
+  // go down BEFORE the process does: a quit while connected used to leave
+  // the proxy pointing at a dead listener until the next launch.
+  StopTunnel();
+  if (SystemProxyBackupExists()) ClearSystemProxy();
+#ifdef _WIN32
+  winnet::BypassRelayStop();
+  winnet::PacServerStop();
+  winnet::ProxyFrontStop();
+  // r32 Lantern — the sidecar goes down cleanly (control /shutdown, then
+  // TerminateProcess) before the reaper sweeps.
+  lantern::Stop();
+  ReapChildCores();
+#endif
+}
+
+void SetDirectRoutes(const std::string& routesText) {
+#ifdef _WIN32
+  // Round 32 routing (Iran profile). The [direct] decision for proxied
+  // apps moves into the FRONT, which dials those targets over the physical
+  // uplink. The PAC / manual bypass list no longer return DIRECT for the
+  // [direct] suffixes: a browser's own DIRECT resolves through the system
+  // resolver, i.e. zeptun's fake-ip table, so its "direct" connection went
+  // into Wintun and on to the core (the reported Firefox reset), never to
+  // the physical network.
+  const std::vector<std::string> cidrs = ParseRouteCidrs(routesText);
+  const RouteRules rules = ParseRouteRules(routesText);
+  const std::vector<std::string> excludes =
+      SelectTunExcludes(cidrs, DirectExcludeBudget(), rules.direct.privateRanges);
+  {
+    std::lock_guard<std::mutex> lock(g_direct_mutex);
+    g_direct_cidrs = excludes;
+  }
+  winnet::SetPacDirectSuffixes(std::vector<std::string>());
+  winnet::SetFrontDirectRoutes(routesText);
+  fprintf(stderr,
+          "routing: %zu direct ranges (%zu TUN excludes, zeptun slots left "
+          "%zu), %zu name rules -> front dials them over the physical uplink\n",
+          cidrs.size(), excludes.size(), DirectExcludeBudget(),
+          rules.direct.suffixes.size() + rules.direct.fulls.size() +
+              rules.direct.keywords.size());
+#else
+  (void)routesText;  // Linux: the app uid is excluded; the core routes.
+#endif
+}
+
+std::string ApplyDirectRoutesLive() {
+#ifdef _WIN32
+  // The PAC is served live (the next fetch sees the new suffixes); the URL
+  // and the manual bypass list are re-published so every reader re-reads
+  // now. The TUN excludes follow at the next tunnel start.
+  if (!SystemProxyBackupExists() || winnet::ProxyFrontPort() <= 0) {
+    return std::string();
+  }
+  int port = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_tunnel_mutex);
+    port = g_tunnel.port;
+  }
+  if (port <= 0) return std::string();
+  return SetSystemProxy(port);
+#else
+  return std::string();
+#endif
+}
+
+#ifdef _WIN32
+int ReapChildCores() {
+  // r32 (item 15) — a child core (psiphon.exe / lyrebird.exe beside
+  // zedvpn.exe) that outlived its session — a core stop that timed out, a
+  // crashed earlier instance whose job object did not exist or did not
+  // nest — keeps its SOCKS/HTTP ports bound and its data directory locked,
+  // and the next Psiphon/Tor start then fails, whatever protocol follows.
+  // Only processes whose IMAGE PATH is one of OUR bundled binaries are
+  // touched (never a user's own psiphon/tor install).
+  const DesktopPaths& p = Paths();
+  // «Tor over WARP» — tor.exe joins the list: an orphan keeps 127.0.0.1:1820
+  // and its DataDirectory lock, and the next Tor over WARP start fails.
+  const std::wstring ours[4] = {Utf8ToWide(p.psiphonBin),
+                                Utf8ToWide(p.lyrebirdBin),
+                                Utf8ToWide(p.lanternBin),
+                                Utf8ToWide(p.torBin)};
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  int killed = 0;
+  PROCESSENTRY32W pe;
+  pe.dwSize = sizeof(pe);
+  const DWORD self = GetCurrentProcessId();
+  for (BOOL more = Process32FirstW(snap, &pe); more;
+       more = Process32NextW(snap, &pe)) {
+    if (pe.th32ProcessID == self || pe.th32ProcessID == 0) continue;
+    const std::wstring exe = pe.szExeFile;
+    if (_wcsicmp(exe.c_str(), L"psiphon.exe") != 0 &&
+        _wcsicmp(exe.c_str(), L"lyrebird.exe") != 0 &&
+        _wcsicmp(exe.c_str(), L"lantern.exe") != 0 &&
+        _wcsicmp(exe.c_str(), L"tor.exe") != 0) {
+      continue;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE |
+                               SYNCHRONIZE,
+                           FALSE, pe.th32ProcessID);
+    if (h == nullptr) continue;
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD len = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    bool mine = false;
+    if (QueryFullProcessImageNameW(h, 0, path, &len)) {
+      for (const std::wstring& o : ours) {
+        if (!o.empty() && _wcsicmp(path, o.c_str()) == 0) mine = true;
+      }
+    }
+    if (mine && TerminateProcess(h, 1)) {
+      WaitForSingleObject(h, 3000);
+      ++killed;
+    }
+    CloseHandle(h);
+  }
+  CloseHandle(snap);
+  if (killed > 0) {
+    fprintf(stderr, "lifecycle: reaped %d orphaned child core(s)\n", killed);
+  }
+  return killed;
+}
+#endif  // _WIN32
+
+int StartBypassRelay(std::string* err) {
+#ifdef _WIN32
+  return winnet::BypassRelayStart(err);
+#else
+  *err = "the bypass relay is Windows-only (Linux exempts the app uid)";
+  return 0;
+#endif
+}
+
+void StopBypassRelay() {
+#ifdef _WIN32
+  winnet::BypassRelayStop();
+#endif
+}
+
+#ifdef _WIN32
+int RunUninstallCleanup() {
+  // 1. the OS proxy, if a session died with it set;
+  SystemProxyHygiene();
+  // 2. the logon task (and the legacy Run entry);
+  SetAutoStart(false);
+  // 3. the Wintun driver, when no adapter uses it any more (wintun.dll's
+  //    own WintunDeleteDriver; absent on old wintun builds — skipped).
+  const std::wstring wintun = Utf8ToWide(Paths().exeDir + "\\wintun.dll");
+  HMODULE lib = LoadLibraryExW(wintun.c_str(), nullptr,
+                               LOAD_WITH_ALTERED_SEARCH_PATH);
+  if (lib != nullptr) {
+    using DeleteDriverFn = BOOL(WINAPI*)();
+    auto del = reinterpret_cast<DeleteDriverFn>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "WintunDeleteDriver")));
+    if (del != nullptr) del();
+    FreeLibrary(lib);
+  }
+  return 0;
+}
+#endif  // _WIN32
+
+}  // namespace zedvpn

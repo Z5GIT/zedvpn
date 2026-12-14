@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- UI polish 12-11 — ONE-STAGE splash: the field is the CENTRE colour
+         of the Flutter splash gradient (#2E86FF → #0236A8), so the native
+         launch window, the API-31 SplashScreen and the first Flutter frame
+         are the same picture; SplashGate then fades its gradient, rings and
+         wordmark in from this flat colour. ONE splash for both modes (UI
+         polish 12-11 r2): there is no values-night variant, and SplashGate
+         ignores night mode too — the day splash, always. -->
+    <color name="splash_bg">#185ED4</color>
+</resources>

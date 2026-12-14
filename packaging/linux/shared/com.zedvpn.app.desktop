@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Zed VPN
+GenericName=VPN Client
+GenericName[fa]=کلاینت وی‌پی‌ان
+Comment=Cross-platform VPN client (MASQUE, WireGuard, VLESS-WS, Tor, Psiphon)
+Comment[fa]=کلاینت چندسکویی وی‌پی‌ان (ماسک، وایرگارد، VLESS، تور، سایفون)
+Exec=zedvpn
+Icon=com.zedvpn.app
+Terminal=false
+Categories=Network;Security;
+StartupWMClass=com.zedvpn.app
+SingleMainWindow=true
+X-Purism-FormFactor=Workstation;Mobile;

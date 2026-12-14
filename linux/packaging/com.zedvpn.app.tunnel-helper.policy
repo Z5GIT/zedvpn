@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Z5GIT</vendor>
+  <vendor_url>https://github.com/Z5GIT/zvpn</vendor_url>
+  <action id="com.zedvpn.app.tunnel-helper">
+    <description>Set up the Zed VPN VPN tunnel</description>
+    <description xml:lang="fa">راه‌اندازی تونل Zed VPN</description>
+    <message>Authentication is required to create the Zed VPN VPN tunnel device and its routes. Only these network operations run with administrator privileges; the app itself keeps running as your user.</message>
+    <message xml:lang="fa">برای ایجاد دستگاه تونل و مسیرهای Zed VPN احراز هویت لازم است. تنها همین عملیات‌های شبکه با دسترسی مدیریتی اجرا می‌شوند؛ خود برنامه با کاربر شما اجرا می‌شود.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/zedvpn-tunnel-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_undefined">no</annotate>
+  </action>
+</policyconfig>

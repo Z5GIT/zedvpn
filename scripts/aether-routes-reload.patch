@@ -1,0 +1,56 @@
+diff --git a/aether/src/socks.rs b/aether/src/socks.rs
+index 60ffbe5..c4b8b3a 100644
+--- a/aether/src/socks.rs
++++ b/aether/src/socks.rs
+@@ -112,10 +112,39 @@ pub fn set_gateway_proxy(address: &str) {
+     }
+ }
+ 
+-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
++// Zed VPN patch (scripts/aether-routes-reload.patch): the core runs
++// IN-PROCESS in the app and outlives a single session, so a OnceLock froze
++// the first session's rules for the life of the process: a routing-area or
++// route-list change (or a first connect made before a profile was picked)
++// never reached later sessions. The rule set is now keyed by the three
++// route inputs (read through crate::settings, as RuleSet::from_env does)
++// and rebuilt whenever one of them changes between sessions.
++type RoutesKey = (Option<String>, Option<String>, Option<String>);
++
++static ROUTES: std::sync::Mutex<Option<(RoutesKey, Arc<RuleSet>)>> =
++    std::sync::Mutex::new(None);
++
++fn routes_key() -> RoutesKey {
++    (
++        crate::settings::var("AETHER_ROUTE_BLOCK").ok(),
++        crate::settings::var("AETHER_ROUTE_DIRECT").ok(),
++        crate::settings::var("AETHER_ROUTES_FILE").ok(),
++    )
++}
+ 
+-fn routes() -> &'static RuleSet {
+-    ROUTES.get_or_init(RuleSet::from_env)
++fn routes() -> Arc<RuleSet> {
++    let key = routes_key();
++    let mut slot = ROUTES
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    if let Some((cached, set)) = slot.as_ref() {
++        if *cached == key {
++            return Arc::clone(set);
++        }
++    }
++    let set = Arc::new(RuleSet::from_env());
++    *slot = Some((key, Arc::clone(&set)));
++    set
+ }
+ 
+ pub(crate) fn routes_given() -> bool {
+@@ -930,7 +959,7 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
+         }
+     }
+ 
+-    match decide_route(routes(), target, named.as_deref(), port) {
++    match decide_route(&routes(), target, named.as_deref(), port) {
+         Action::Block => {
+             log::debug!("[route] block tcp {target}:{port}");
+             if !replied {

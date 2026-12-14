@@ -1,0 +1,4115 @@
+/// PlatformEngineAdapter — the M2 production adapter that wires the REAL
+/// cores to the UI (architecture B+, prompt §3/§7):
+///
+///  * **Aether (Rust/WARP)** runs IN-PROCESS through its C API
+///    (`libaether.so`, see [AetherCore]) with the exact CLI flags of the
+///    pinned commit — the mapping lives in [AetherArguments] below and is
+///    evidence-locked to `docs/CLI_REFERENCE.md` + `transport_modes.dart`.
+///  * **zeptun (Zig/TUN)** is started by the Android `VpnService` through its
+///    own JNI bridge (`libzeptun-jni.so`, class `dev.zeptun.Zeptun`) — only
+///    in «تونل» mode.
+///  * **Connected** is emitted ONLY after the end-to-end probe
+///    ([TunnelProbe]) succeeded through the tunnel (§6.6) — the probe also
+///    produces the real ping and exit-country values.
+///
+/// Honest gaps (documented, not hidden): SMART auto mode is not implemented
+/// in the pinned core (SMART_AUTO_SPEC.md); the OS kill-switch/always-on
+/// integration lands with a later step. Proxy mode serves the local SOCKS
+/// listener only. The core's own log lines are captured process-wide by the
+/// Kotlin layer (stderr → filesDir/logs/core-log.txt) and shown by the
+/// settings diagnostics page.
+///
+/// v4.21 lifecycle hardening (owner device-test round 3):
+///  * every coreStart is preceded by a full `AETHER_*` environment cleanup
+///    (aether_env.dart — the in-process core's CLI parser only ever SETS
+///    env vars, so session N+1 inherited session N's mode and died at
+///    startup: engineClosed, state: null);
+///  * the core's REAL exit reason (`result.error` of a done job) is carried
+///    into the failed screen instead of the anonymous "state: null";
+///  * tunnel platform events are SESSION-TAGGED — a stale service
+///    instance's late `down/destroy` can no longer kill the next walk;
+///  * the connect walk waits for the previous session's listener port to
+///    actually come free before starting the new core (bind-race guard).
+///
+/// v4.26 connection-logic round (owner device-test round 4 — «منطق اتصال رو
+/// چک کن و عملکرد برنامه رو طبق منطق اتصال اصلاح کن»):
+///  * WALK GENERATIONS replace the boolean `_disconnecting` cancellation —
+///    a cancelled walk can never resume, never emit a late failure, never
+///    kill the NEXT session's engines, and a cancel during the walk's own
+///    startup cleanup can no longer be LOST (the old bug established a
+///    tunnel while the UI showed «disconnected»);
+///  * the job id is PROCESS-DURABLE (Kotlin companion): a recreated
+///    isolate adopts it on resync, so a disconnect after reopening the app
+///    actually CANCELS the core (no more orphaned listener blocking the
+///    next connect until a force-close);
+///  * the resume sets the holder identity BEFORE its probe (a disconnect
+///    during the resume probe used to stop the core hold instead of the
+///    VPN service and left the tunnel running);
+///  * the expected `down: destroy` of OUR OWN stop is filtered (no spurious
+///    failed screen after a clean disconnect);
+///  * the stats ticker is generation-scoped and non-reentrant.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show Directory, File, Platform, SocketException;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../core/app_activity.dart';
+import '../core/app_assets.dart';
+import 'aether_env.dart';
+import 'aether_ffi.dart';
+import 'aether_process_gate.dart';
+import 'app_tunnel.dart';
+import 'connection_state.dart';
+import 'country_routes.dart';
+import 'core_log.dart';
+import 'core_settings.dart';
+import 'egress_locations.dart';
+import 'engine.dart';
+import 'hybrid_routing.dart';
+import 'iape/iape_hub.dart';
+import 'lantern_platform.dart';
+import 'smart_scorecard.dart';
+import 'tor_exe.dart';
+import 'tunnel_probe.dart';
+import 'transport_modes.dart';
+
+/// Builds the Aether CLI arguments (evidence-locked; pure and unit-tested).
+///
+/// v4.20 — the selection is TWO independent knobs (owner device test:
+/// «منظورم این بود اول وایرگارد وصل شه و بعد سایفون نه اینکه کلا وایرگارد
+/// به جاش وصل شه»):
+///  * [protocol] — the WARP-leg tile (AUTO..MIM; WireGuard is the cold
+///    default per the v4.19 decree). In a CHAIN mode this is the protocol
+///    of the WARP tunnel the inner exit rides on — the core combines
+///    `--protocol wg --psiphon` into "WireGuard WARP first, Psiphon over
+///    it" (lib.rs L222-227: run_chain dials the held --bind listener).
+///  * [chain] — the overlay family member (torChain…psiphonOnly) or null
+///    for a plain connection.
+/// Round 32 routing (Iran profile) — may the in-process core dial the
+/// routing area's `[direct]` targets itself?
+///
+/// Everywhere but a Windows TUNNEL, yes: Android exempts the app from its
+/// VpnService (`addDisallowedApplication`), Linux excludes the app's uid,
+/// and proxy mode has no TUN at all. On a Windows tunnel, no: Windows has
+/// no per-process route, so the core's direct socket followed zeptun's
+/// 0/1 + 128/1 back into Wintun, and its system-resolver lookup came back
+/// from zeptun's fake-ip table — `ipmyp.ir` → 198.18.x.y → zeptun → the
+/// core → direct again, a loop with no exit (the owner's Firefox
+/// PR_CONNECT_RESET_ERROR on Iranian sites; foreign sites unaffected). The
+/// native system-proxy front takes those targets instead and dials them
+/// over the physical uplink with the physical adapter's DNS.
+bool coreDialsDirect({required bool isWindows, required bool tunnel}) =>
+    !(isWindows && tunnel);
+
+class AetherArguments {
+  /// r31 — the Windows whole-device tunnel of a `-only` family (tor alone /
+  /// psiphon alone) needs the runner's bypass relay: the core's direct leg
+  /// must leave through the physical uplink, not the TUN it feeds.
+  ///
+  /// r32 (Tor round) — the REVERSE family members need it for exactly the
+  /// same reason, and r31 missed them. In «وارپ اور تور» (torReverse) and
+  /// «وارپ اور سایفون» (psiphonReverse) Tor / Psiphon comes up FIRST with
+  /// no tunnel underneath it (aether/src/tor.rs `start_reverse` →
+  /// `establish(state, None, …)`; psiphon.rs `start_reverse` →
+  /// `upstream_url()`), dialling relays / Psiphon servers DIRECTLY — IPs
+  /// that are not in the WARP exclude list. Windows has no per-process
+  /// route (zeptun's `allow_app` is a WFP permit, not a route), so those
+  /// dials entered the TUN, came back to the core's own 1819 listener —
+  /// which only serves once the WARP leg dialled THROUGH Tor/Psiphon is up
+  /// — and the bootstrap waited on itself until the walk's budget ran out.
+  /// Android exempts the whole app uid (ZedVpnVpnService
+  /// addDisallowedApplication), Linux the exclude_uid rule, so the same
+  /// modes connect there. The core's own design takes the relay as-is:
+  /// tor/psiphon dial through `--upstream` until they are up, and lib.rs
+  /// then re-points AETHER_UPSTREAM at their socks port for the WARP leg.
+  ///
+  /// The CHAIN members (torChain «تور اور وارپ», psiphonChain) keep NO
+  /// relay: Tor/Psiphon dial the core's own loopback 1819 (lib.rs
+  /// `run_chain(held, …)`; arti also hands that proxy to its PT as
+  /// TOR_PT_PROXY), and the WARP leg underneath goes to the excluded
+  /// Cloudflare CIDRs. Plain modes and proxy mode never need it.
+  static bool needsWindowsBypassRelay({
+    required bool windows,
+    required bool tunnel,
+    required ProtocolId? overlay,
+  }) =>
+      windows &&
+      tunnel &&
+      (overlay == ProtocolId.torOnly ||
+          overlay == ProtocolId.psiphonOnly ||
+          overlay == ProtocolId.torReverse ||
+          overlay == ProtocolId.psiphonReverse);
+
+  /// «Tor over WARP» on Windows — the Se7en-Pro pattern: aether runs the
+  /// WARP leg ONLY (no `--tor`, no tor PT / state dir / bridge args) and
+  /// the official C Tor (tor.exe, beside zedvpn.exe) rides its 1819 SOCKS
+  /// listener as a separate process, serving the torChain exit port 1820
+  /// (see tor_exe.dart for the why: the in-process arti stalled at 15% on
+  /// Windows). Every other platform and every other mode keeps the core's
+  /// own in-process Tor exactly as before.
+  static bool usesExternalTor({
+    required bool windows,
+    required ProtocolId? overlay,
+  }) =>
+      windows && overlay == ProtocolId.torChain;
+
+  /// `args` without the core's tor-family bridge switches (each
+  /// `--tor-bridge` with its line, and `--no-tor-bridges`) — the external
+  /// tor.exe takes no bridges when chained over WARP.
+  static List<String> withoutTorBridgeArgs(List<String> args) {
+    final out = <String>[];
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] == '--tor-bridge') {
+        i++; // skip its value too
+        continue;
+      }
+      if (args[i] == '--no-tor-bridges') continue;
+      out.add(args[i]);
+    }
+    return out;
+  }
+
+  /// Round 32 routing (Iran profile) — `args` without any
+  /// `--route-direct <list>` pair. On a Windows tunnel the user's own
+  /// [direct] list reaches the native front instead (startVpn's
+  /// `directRoutes`), which dials those targets over the physical uplink;
+  /// the core would dial them back into Wintun (see [coreDialsDirect]).
+  static List<String> withoutRouteDirect(List<String> args) {
+    final out = <String>[];
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] == '--route-direct') {
+        i++; // skip its value too
+        continue;
+      }
+      out.add(args[i]);
+    }
+    return out;
+  }
+
+  /// r31 — the core's upstream for the bypass relay: plain `socks5://`
+  /// without credentials (the only form arti's channel proxy accepts —
+  /// aether/src/tor.rs refuses anything else for tor).
+  static List<String> bypassRelayArgs(int port) => <String>[
+    '--upstream',
+    'socks5://127.0.0.1:$port',
+  ];
+
+  static List<String> build({
+    required ProtocolId protocol,
+    ProtocolId? chain,
+    String? countryCode,
+    int scanSpeed = 5,
+    CoreSettings? core,
+    required String filesDir,
+    required String nativeLibraryDir,
+    String? lyrebirdPath,
+    String? psiphonPath,
+    String? loopbackGateFile,
+    bool routeDirectInCore = true,
+    bool externalTor = false,
+  }) {
+    final overlay = chain;
+    // Windows «Tor over WARP» (see [usesExternalTor]): the core runs the
+    // plain WARP leg; tor.exe supplies the Tor half on 1820.
+    final inProcessTor =
+        overlay != null && overlay.isTor &&
+        !(externalTor && overlay == ProtocolId.torChain);
+    final modeId = effectiveMode(protocol, overlay);
+    final mode = TransportModes.byId(modeId);
+    final args = <String>[
+      // Listener + identity storage (writable app dir — the core creates
+      // parents itself, config.rs write_private).
+      '--bind', '127.0.0.1:1819',
+      '--config', '$filesDir/aether/warp.toml',
+      '--log-level', 'info',
+      // Endpoint-scan profile («سرعت اسکن», 1..5 → the five pinned modes).
+      '--scan', scanProfile(scanSpeed),
+      // v4.37 — the last interactive prompt, killed the same way: with a
+      // saved last-connection gateway the core asks «Reconnect to it now
+      // without rescanning? [Y/n]» on stdin (want_quick_reconnect, lib.rs)
+      // — a TTY launch hung there from the SECOND connect on.
+      // v1.1 — the answer is now the USER's «scan reuse» setting, and it
+      // stays explicit BOTH ways, so the prompt can never come back:
+      //  * reuse (default) → `--quick-reconnect` (AETHER_QUICK_RECONNECT=1,
+      //    the value the non-TTY default produced): the saved gateways
+      //    (<config>-masque-lastconn.toml / <config>-lastconn.toml) are
+      //    VERIFIED first and reused; a dead one falls through to a scan;
+      //  * fresh → `--no-quick-reconnect` (=0): want_quick_reconnect
+      //    returns false before any prompt, the saved gateway is ignored
+      //    and the user's scan profile runs from scratch. The file itself
+      //    is kept (the core rewrites it after the next success), so
+      //    switching back to reuse works at once — nothing to delete.
+      // A null core (tests / the core's own defaults) keeps the v4.37 reuse.
+      (core?.reuseLastScan ?? true)
+          ? '--quick-reconnect'
+          : '--no-quick-reconnect',
+    ];
+
+    // --- the WARP-leg protocol FIRST, then the overlay on top of it —
+    // the args read exactly like the owner's decree («اول وایرگارد وصل شه
+    // و بعد سایفون»): --protocol wg --psiphon = WireGuard WARP first,
+    // Psiphon over it.
+    args.addAll(protocolArgs(protocol, overlay));
+
+    // --- the overlay family's own flag (cli.rs L584-600) ---
+    if (overlay != null) {
+      switch (overlay) {
+        case ProtocolId.torChain:
+          if (inProcessTor) args.add('--tor');
+        case ProtocolId.torReverse:
+          args.add('--tor-reverse');
+        case ProtocolId.torOnly:
+          args.add('--tor-only');
+        case ProtocolId.psiphonChain:
+          args.add('--psiphon');
+        case ProtocolId.psiphonReverse:
+          args.add('--psiphon-reverse');
+        case ProtocolId.psiphonOnly:
+          args.add('--psiphon-only');
+        default:
+          break; // a plain tile — no overlay flag
+      }
+    }
+
+    // --- tor family: the pluggable transport + a writable state dir.
+    // The packaged PT is lyrebird (aether's own pt-build.sh builds
+    // gitlab.torproject.org/.../lyrebird). bridges.rs search_dirs() only
+    // scans DESKTOP paths (/usr/lib/tor/…, $HOME/.local/share/…) and the
+    // binary is renamed liblyrebird.so for jniLibs extraction — without an
+    // explicit --tor-pt the auto-bridge plan finds NO transport on Android
+    // and Tor can never bootstrap (owner: «تور وصل نمیشه»). The protocol
+    // claims mirror aether's own PT_BINARIES row for lyrebird
+    // (bridges.rs L32-52); arti uses only the methods the binary itself
+    // reports over the PT protocol, so an over-claim costs one failed
+    // bridge, never a fake exit.
+    if (inProcessTor) {
+      // v4.36 — the desktop runners resolve the binary's own name
+      // (lyrebird / lyrebird.exe beside the executable); Android keeps the
+      // jniLibs name verbatim (liblyrebird.so, extractNativeLibs).
+      final lyrebird = lyrebirdPath ?? '$nativeLibraryDir/liblyrebird.so';
+      for (final pt in const [
+        'obfs4',
+        'snowflake',
+        'webtunnel',
+        'meek_lite',
+        'obfs3',
+        'scramblesuit',
+      ]) {
+        args.addAll(['--tor-pt', '$pt=$lyrebird']);
+      }
+      // Explicit (not the warp.toml-sibling default) so tests + logs read
+      // the same path the core uses.
+      args.addAll(['--tor-dir', '$filesDir/aether/tor-state']);
+    }
+
+    // --- psiphon family: binary + writable state dir. The Go binary is
+    // packaged renamed to libpsiphon.so so the installer extracts it with
+    // the exec bit (extractNativeLibs) — evidence: psiphon.rs BINARY_NAMES
+    // = psiphon-tunnel-core/psiphon and `--psiphon-bin` is "the
+    // psiphon-tunnel-core binary to run" (cli.rs). v4.18 shipped
+    // liblyrebird.so here — lyrebird is Tor's obfs4 PT, NOT the psiphon
+    // client; fixed in v4.19 (owner device test: «از کارکرد تور و سایفون
+    // مطمن نیستم»).
+    // Aether 2.5.0 — `--handshake-via <region>` starts Psiphon in that
+    // region for the HTTP/3 handshake (handoff.rs open_region_helper →
+    // psiphon::start_for_region), so the plain MASQUE/gool/mim session
+    // needs the psiphon binary + its state dir too (handoff check_setting
+    // refuses a region without a psiphon binary).
+    final handshakeVia = core == null ? null : handshakeViaValue(core, protocol, overlay);
+    final handshakeRegion =
+        handshakeVia != null && RegExp(r'^[A-Z]{2}$').hasMatch(handshakeVia)
+            ? handshakeVia
+            : null;
+    if ((overlay != null && overlay.isPsiphon) || handshakeRegion != null) {
+      // v4.36 — same desktop resolution as the tor PT above; Android keeps
+      // libpsiphon.so verbatim.
+      final psiphon = psiphonPath ?? '$nativeLibraryDir/libpsiphon.so';
+      args.addAll([
+        '--psiphon-bin', psiphon,
+        '--psiphon-dir', '$filesDir/aether/psiphon',
+      ]);
+    }
+
+    // Country pinning — only where the core can actually honor it:
+    //  * WARP-exit modes → --exit-loc (allow-list policy, exitloc.rs);
+    //  * Psiphon-exit modes → --psiphon-region (lyrebird egress region);
+    //  * Tor exits are what they are — passing a pin would be a lie.
+    //  * Aether 2.5.0 — with `--handshake-via <region>` the exit IS that
+    //    region (the handshake is made there and QUIC migration keeps the
+    //    exit), so `--exit-loc` is pinned to it instead of the wheel pick
+    //    (the core would default it to the region anyway; an explicit
+    //    different pick would only make the policy refuse the tunnel).
+    final country =
+        (handshakeRegion ?? countryCode)?.trim().toUpperCase();
+    if (country != null && country.length == 2) {
+      if (mode.exitKind == ExitKind.warp) {
+        args.addAll(['--exit-loc', country]);
+      } else if (mode.exitKind == ExitKind.psiphonExit) {
+        args.addAll(['--psiphon-region', country.toLowerCase()]);
+      }
+    }
+
+    // --- v4.22 — the fine-grained core layer (the settings sub-pages).
+    // Folded ONLY when a layer was handed in: a null core means the CORE's
+    // OWN defaults, arg-silent (v4.34 — the `?? CoreSettings()` fallback is
+    // gone: a fresh CoreSettings now deliberately carries the APP defaults
+    // — `--h2` + `--noize balanced`, owner round 10 — which must never leak
+    // into a null-core build; the adapter always passes the store's layer).
+    if (core != null) {
+      final folded = routeDirectInCore
+          ? coreArgs(core, protocol, overlay)
+          : withoutRouteDirect(coreArgs(core, protocol, overlay));
+      args.addAll(
+        overlay != null && overlay.isTor && !inProcessTor
+            ? withoutTorBridgeArgs(folded)
+            : folded,
+      );
+    }
+    // Family Shield 2.1 — the loopback accept gate (tunnel mode with the
+    // shield on): only this process (and, on the socks5 listener, holders of
+    // the session secret in this app-private file) may use the core's
+    // loopback listeners. The secret itself never enters the argument list.
+    if (loopbackGateFile != null) {
+      args.addAll(['--loopback-gate', loopbackGateFile]);
+    }
+    return args;
+  }
+
+  /// The [CoreSettings] → CLI folding (v4.22). Every entry cites its
+  /// pinned-core arm in docs/CLI_REFERENCE.md; skipped when the value
+  /// equals the core's own default (the evidence-locked arg list stays
+  /// as quiet as before for a fresh CoreSettings).
+  ///
+  /// The tor family's log verbosity has NO CLI flag in the pin
+  /// (AETHER_TOR_LOG, cli.rs L432 — env-only): the adapter injects it
+  /// through the process environment instead.
+  static List<String> coreArgs(
+    CoreSettings core,
+    ProtocolId leg,
+    ProtocolId? overlay,
+  ) {
+    final a = <String>[];
+
+    // -- TLS ClientHello fragmentation (the owner's Iran headline; the
+    // core's own USAGE blesses it for this market: “as Iran's does”).
+    final frag = core.effectiveFragment;
+    if (core.fragmentPreset != FragmentPreset.off) {
+      a.add('--fragment');
+      if (frag.size.isNotEmpty) a.addAll(['--fragment-size', frag.size]);
+      if (frag.delay.isNotEmpty) a.addAll(['--fragment-delay', frag.delay]);
+    }
+
+    // -- transport (#35-37, #40).
+    // v4.37 — the MASQUE transport is EXPLICIT both ways. `--h2` alone left
+    // AETHER_MASQUE_HTTP2 unset on the H3 side, so `select_masque_transport()`
+    // (lib.rs) printed "MASQUE transport:" and waited on stdin (same
+    // non-interactive decree as -4 above). `--h3` sets AETHER_MASQUE_HTTP2=0,
+    // which masque_h2::enabled() treats exactly like unset — same behavior,
+    // no hidden prompt.
+    if (core.h2Transport) {
+      a.add('--h2');
+    } else {
+      a.add('--h3');
+    }
+    if (!core.quicV2) a.add('--no-quic-v2');
+    // v2.1.0 — the custom `--dns` flag is RETIRED with the app's DNS
+    // feature: the core's own built-in resolver (1.1.1.1 / 1.0.0.1)
+    // serves every tunnel. A user-selected resolver could never answer
+    // from inside the WARP tunnel and poisoned the exit-location check
+    // (the WireGuard reconnect loop of 2026-11-17).
+
+    // -- v4.31 dial layer: the IP version (#11-13; v4 = the core's own
+    // default — pass nothing) and the upstream proxy (#3, PLAIN modes
+    // only: the reverse family modes own AETHER_UPSTREAM internally for
+    // their carrier, lib.rs L203-244 — a user value there would fight
+    // the chain itself).
+    switch (core.ipVersion) {
+      // v4.37 — the NON-INTERACTIVE decree (owner round 13): every prompt
+      // the pinned core asks stdin for is now answered by an explicit flag.
+      // The old "v4 = the core's own default, pass nothing" left AETHER_IP
+      // unset, so `select_ip_version()` (lib.rs) printed "IP version to
+      // scan:" and WAITED on stdin whenever the app was launched from a
+      // terminal (prompt_line: is_terminal → read_line — the owner's sudo
+      // run hung exactly there). `-4` sets AETHER_IP=v4 — the same value the
+      // prompt's default would produce, so behavior is unchanged on every
+      // platform; only the hidden stdin dependency is gone.
+      case IpVersion.v4:
+        a.add('-4');
+      case IpVersion.v6:
+        a.add('-6');
+      case IpVersion.dual:
+        a.add('--dual');
+    }
+    if (overlay == null) {
+      final upstream = core.upstreamProxy.trim();
+      if (upstream.isNotEmpty) a.addAll(['--upstream', upstream]);
+    }
+
+    // -- v4.31 ECH — encrypted SNI (#45-47), independent of the TLS
+    // fingerprint switches: `--ech auto` looks the key up over DoH
+    // (`--ech-dns`, default udp://1.1.1.1), `manual` takes the base64
+    // key verbatim. Without a usable key the handshake neither leaks
+    // the name nor proceeds (cli.rs L154-167) — honest.
+    switch (core.echMode) {
+      case EchMode.off:
+        break;
+      case EchMode.auto:
+        a.addAll(['--ech', 'auto']);
+      case EchMode.manual:
+        final key = core.echKey.trim();
+        if (key.isNotEmpty) a.addAll(['--ech', key]);
+    }
+    if (core.echMode != EchMode.off) {
+      final echDns = core.echDns.trim();
+      if (echDns.isNotEmpty) a.addAll(['--ech-dns', echDns]);
+    }
+
+    // -- engine-wide: noize (#34), log level (#113).
+    // v1.1 — `--perf` (the core's cpu/ram auto-detection is right on every
+    // phone) and `--keepalive` (WireGuard only, the core's 5 s is the WARP
+    // client's own value) are retired from the app.
+    if (core.noize != NoizeProfile.defaultValue) {
+      a.addAll(['--noize', core.noize.name]);
+    }
+    if (core.logLevel != CoreLogLevel.info) {
+      a.addAll(['--log-level', core.logLevel.name]);
+    }
+
+    // -- v1.1 MASQUE server name — ALWAYS explicit (cli.rs --masque-sni):
+    // the core default www.cloudflare.com is blocked for masque-h2 on
+    // several networks, so the app default is kDefaultMasqueSni; and the
+    // SNI health test plants AETHER_MASQUE_SNI in-process, which an
+    // explicit flag always overrides. Harmless on WireGuard (no TLS).
+    // Aether 2.5.0 — a comma list (sni.rs parse): the first name is sent
+    // first, the scan tries the others on some gateways and keeps the one
+    // that answers for the next start.
+    a.addAll(['--masque-sni', core.effectiveMasqueSnis.join(',')]);
+
+    // -- Aether 2.5.0 `--handshake-via` (HTTP/3 only, see
+    // [handshakeViaValue]) and gool's `--nat64` exit country.
+    final via = handshakeViaValue(core, leg, overlay);
+    if (via != null) a.addAll(['--handshake-via', via]);
+    if (leg == ProtocolId.gool && core.nat64Exit != Nat64Exit.auto) {
+      a.addAll(['--nat64', core.nat64Exit.name.toUpperCase()]);
+    }
+
+    // -- v1.1 TLS: the fingerprint customizer is retired (every switch only
+    // moved the ClientHello away from the Chrome one the core mimics).
+    if (core.tlsVerify) a.add('--tls-verify');
+    // The two Chrome extensions the core leaves out by default — opt-in.
+    if (core.chromeFingerprint) {
+      a.addAll(['--tls-cert-compression', 'brotli', '--tls-alps', 'new']);
+    }
+
+    // -- v1.1 manual endpoint (`--peer ip:port`, skips the scan) — only
+    // where a MASQUE/WireGuard WARP leg actually dials it: not gool/mim
+    // (their own hop flags) and not the tunnel-less *-only modes.
+    final peer = core.manualPeer.trim();
+    final peerLeg = leg == ProtocolId.masque ||
+        leg == ProtocolId.wireguard ||
+        leg == ProtocolId.auto;
+    final tunnelLess =
+        overlay == ProtocolId.torOnly || overlay == ProtocolId.psiphonOnly;
+    if (peer.isNotEmpty && isValidPeer(peer) && peerLeg && !tunnelLess) {
+      a.addAll(['--peer', peer]);
+    }
+
+    // -- routing lists (#101-102).
+    final block = core.routeBlock.trim();
+    if (block.isNotEmpty) a.addAll(['--route-block', block]);
+    final direct = core.routeDirect.trim();
+    if (direct.isNotEmpty) a.addAll(['--route-direct', direct]);
+
+    // -- psiphon family (#87-94).
+    if (overlay != null && overlay.isPsiphon) {
+      if (core.psiphonFronting != PsiphonFronting.auto) {
+        a.addAll(['--psiphon-mode', core.psiphonFronting.name]);
+      }
+      final cdnSni = core.cdnSni.trim();
+      if (cdnSni.isNotEmpty) a.addAll(['--psiphon-cdn-sni', cdnSni]);
+      final cdnIps = core.cdnIps.trim();
+      if (cdnIps.isNotEmpty) a.addAll(['--psiphon-cdn-ips', cdnIps]);
+      // v4.31 — the built-in fronting edge lists (#91); empty = all.
+      final cdnSets = core.cdnSets.trim();
+      if (cdnSets.isNotEmpty) a.addAll(['--psiphon-cdn-sets', cdnSets]);
+      // v4.31 — pasted server entries (#94); empty = built-in discovery.
+      final entries = core.psiphonServerEntries.trim();
+      if (entries.isNotEmpty) {
+        a.addAll(['--psiphon-server-entries', entries]);
+      }
+    }
+
+    // -- tor family (#70-72).
+    if (overlay != null && overlay.isTor) {
+      if (core.torBridges == TorBridgePolicy.off) {
+        a.add('--no-tor-bridges');
+      } else if (core.torBridges == TorBridgePolicy.custom) {
+        // v4.31 — the owner's manual bridge lines (round 7: «وارد کردن
+        // دستی پل های تور»): one `--tor-bridge` per non-empty line — the
+        // core's append() joins them with ';' into AETHER_TOR_BRIDGES,
+        // which tor.rs parses as Bridges::Manual(lines). Comment/empty
+        // lines are skipped.
+        for (final raw in core.torBridgeLines.split('\n')) {
+          final line = raw.trim();
+          if (line.isEmpty || line.startsWith('#')) continue;
+          a.addAll(['--tor-bridge', line]);
+        }
+      }
+    }
+
+    return a;
+  }
+
+  /// Aether 2.5.0 — the `--handshake-via` value for this session, or null.
+  /// Only where the core can honor it (handoff.rs check_setting /
+  /// check_protocol): HTTP/3 selected, a WARP leg that carries an HTTP/3
+  /// MASQUE hop (MASQUE, gool, mim — never WireGuard/gool-classic), no
+  /// Tor/Psiphon family overlay (reverse modes force HTTP/2; the chain and
+  /// only modes run Psiphon/Tor themselves), not IPv6-only, and — for a
+  /// proxy — no `--upstream` (ProxyWithUpstream). Anything else passes
+  /// nothing, so the core never refuses to start over it.
+  static String? handshakeViaValue(
+    CoreSettings core,
+    ProtocolId leg,
+    ProtocolId? overlay,
+  ) {
+    final value = core.handshakeViaSetting;
+    if (value == null) return null;
+    if (core.h2Transport) return null;
+    if (overlay != null) return null;
+    final carriesH3 = leg == ProtocolId.masque ||
+        leg == ProtocolId.auto ||
+        leg == ProtocolId.gool ||
+        leg == ProtocolId.mim;
+    if (!carriesH3) return null;
+    if (core.ipVersion == IpVersion.v6) return null;
+    if (core.handshakeViaMode == HandshakeViaMode.proxy &&
+        core.upstreamProxy.trim().isNotEmpty) {
+      return null;
+    }
+    return value;
+  }
+
+  /// v4.31 — the family-leg setting → the [ProtocolId] the arg builder
+  /// speaks (the enum order mirrors the protocol sheet's own tiles).
+  static ProtocolId legProtocolId(AetherLegProtocol leg) => switch (leg) {
+    AetherLegProtocol.wireguard => ProtocolId.wireguard,
+    AetherLegProtocol.masque => ProtocolId.masque,
+    AetherLegProtocol.gool => ProtocolId.gool,
+    AetherLegProtocol.goolClassic => ProtocolId.goolClassic,
+    AetherLegProtocol.mim => ProtocolId.mim,
+  };
+
+  /// The mode the ENGINE actually runs: the overlay when one is selected,
+  /// else the leg tile (AUTO resolves to the core's own default, MASQUE).
+  static ProtocolId effectiveMode(ProtocolId leg, ProtocolId? overlay) {
+    if (overlay != null) return overlay;
+    return leg == ProtocolId.auto ? ProtocolId.masque : leg;
+  }
+
+  /// The `--protocol` argument pair(s) for the WARP leg, mapped per overlay
+  /// family (evidence: lib.rs L131-139, L203-218, L229-244; cli.rs L637-653):
+  ///  * ONLY modes return before the protocol session ever runs — pass the
+  ///    core default so `select_protocol()`'s INTERACTIVE menu (lib.rs
+  ///    L3281-3337) can never hang the headless job;
+  ///  * REVERSE modes carry TCP only: the core REFUSES the UDP-to-WARP legs
+  ///    (WireGuard, GOOL Classic) with its own error and forces the HTTP/2
+  ///    carrier regardless — map those legs to MASQUE honestly (the
+  ///    core's own error text blesses "--masque or --gool");
+  ///  * CHAIN modes take the leg VERBATIM: `--protocol wg --psiphon` is
+  ///    exactly "WireGuard WARP first, Psiphon over it".
+  static List<String> protocolArgs(ProtocolId leg, ProtocolId? overlay) {
+    if (overlay == ProtocolId.torOnly || overlay == ProtocolId.psiphonOnly) {
+      return const ['--protocol', 'masque'];
+    }
+    var l = leg;
+    if (overlay == ProtocolId.torReverse ||
+        overlay == ProtocolId.psiphonReverse) {
+      if (l == ProtocolId.auto ||
+          l == ProtocolId.wireguard ||
+          l == ProtocolId.goolClassic) {
+        l = ProtocolId.masque;
+      }
+    }
+    return switch (l) {
+      ProtocolId.wireguard => const ['--protocol', 'wg'],
+      ProtocolId.gool => const ['--protocol', 'gool'],
+      // GOOL classic is NOT a protocol value: parser sets
+      // AETHER_PROTOCOL=gool AND AETHER_GOOL_MODE=classic (cli.rs L644-647).
+      ProtocolId.goolClassic => const ['--protocol', 'gool', '--gool-classic'],
+      ProtocolId.mim => const ['--protocol', 'mim'],
+      // masque + auto (auto = the core's own default) + unreachable family
+      // members (the overlay, not the leg, carries those) all land on the
+      // core default.
+      _ => const ['--protocol', 'masque'],
+    };
+  }
+
+  /// «سرعت اسکن» 1..5 → the five pinned scan profiles (CLI_REFERENCE #28-33).
+  /// 5 = fastest (turbo, the sheet's default) … 1 = deepest (ironclad).
+  static String scanProfile(int speed) => switch (speed.clamp(1, 5)) {
+    5 => 'turbo',
+    4 => 'balanced',
+    3 => 'thorough',
+    2 => 'verified',
+    _ => 'ironclad',
+  };
+}
+
+/// The zeptun TOML handed to `nativeStart` (zeptun config keys, frozen pin:
+/// preset mobile + socks5 handler + fake-IP DNS = remote resolution through
+/// the core; the fd is injected by the JNI bridge itself).
+///
+/// v4.31 — [tcpOnly] adds `handler.socks5.udp = false` for the
+/// tor/psiphon family modes: zeptun then refuses every UDP flow at open
+/// and answers ICMP port-unreachable (src/stack/udp.zig →
+/// icmp.sendUnreachable), the honest "this network has no UDP" that apps
+/// fall back from — instead of relaying into the core's silent
+/// drop-everything UDP relay (socks.rs accepts the ASSOCIATE, drops all
+/// non-DNS datagrams). Fake-IP DNS keeps working: zeptun answers it
+/// locally in front of the handler (src/stack/dns.zig).
+///
+/// v4.31b — the VALUE FORM is the document schema's bool, not the enum
+/// tag: the TOML/JSON document layer (config_json.zig L59) declares
+/// `udp: ?bool` and maps it `if (u) .enabled else .disabled`; the parser
+/// (config_toml.zig scalar) accepts ONLY the bare words `true`/`false`
+/// for it. v4.31 shipped `udp = "disabled"` — a quoted string — so
+/// `zeptun_create_from_toml` failed with ConfigError and nativeStart's
+/// rc≠0 surfaced as «establish-failed» on EVERY tcpOnly mode (owner
+/// round 8: psiphon/tor fail immediately, aether modes fine — they omit
+/// the line). The `enabled`/`disabled` enum tags exist only on the
+/// in-process Config struct and the CLI flags (--socks5-no-udp), never
+/// in a config document.
+///
+/// v4.38 — [socksStrict] adds `pipeline = false` + `optimistic_data =
+/// false` for the psiphon family's tunnel modes (psiphonChain/psiphonOnly):
+/// their SOCKS target is psiphon-tunnel-core's goptlib server, whose
+/// `socksFlushReadBuffer` (psiphon/common/goptlib/socks.go) rejects ANY
+/// byte left buffered after a SOCKS message — zeptun's pipelined
+/// handshake (greeting+request in one write; handler.zig `d.pipelined`,
+/// auto→on without auth) and its optimistic data (request + early
+/// payload, `sendWithEarly`) each tripped it, so every TCP flow of the
+/// psiphon TUNNEL died at the handshake while the same port's proxy-mode
+/// probe (strictly sequential) passed — the owner's round-13 addendum
+/// defect, in every version. Byte-level proof:
+/// scripts/psiphon_socks_pipeline_check.py. Both keys are ?bool in the
+/// document schema (config_json.zig socks5 struct), same bool form as
+/// `udp`. The mobile preset here matches ZedVpnVpnService.kt; the
+/// desktop preset variant lives in desktop_shared/desktop_engine.cpp.
+class ZeptunConfigToml {
+  static String build({
+    required int socksPort,
+    required bool tcpOnly,
+    bool socksStrict = false,
+  }) =>
+      '''
+preset = "mobile"
+
+[handler]
+kind = "socks5"
+
+[handler.socks5]
+server = "127.0.0.1:$socksPort"
+${tcpOnly ? 'udp = false' : ''}
+${socksStrict ? 'pipeline = false\noptimistic_data = false' : ''}
+
+[dns]
+fake_ip = true
+''';
+}
+
+/// The production adapter. Talks to the platform over the `zedvpn/engine`
+/// MethodChannel (see MainActivity.kt / ZedVpnVpnService.kt) and to Aether
+/// over dart:ffi. One active connection at a time; disconnect always cleans
+/// BOTH engines even if connect failed halfway.
+class PlatformEngineAdapter implements EngineAdapter, EnginePingProbe {
+  PlatformEngineAdapter({
+    Duration? statsInterval,
+    this._coreFactory,
+    SmartScorecard? scorecard,
+    this.portOffset = 0,
+    IapeHub? iape,
+  })  : _statsInterval = statsInterval ?? const Duration(seconds: 5),
+        _scorecard = scorecard ?? SmartScorecard(),
+        _iape = iape ?? IapeHub.instance;
+
+  /// IAPE — the Intelligent Adaptive Protocol Engine hub (docs/iape.md):
+  /// learns from EVERY session (manual and Auto) and plans the Auto walk.
+  final IapeHub _iape;
+
+  /// The live session the engine is learning from (null when none).
+  _IapeSession? _iapeSession;
+
+  /// The last failure code [_emitFail] or a candidate failure carried
+  /// (separates protocol failures from permission/bridge failures).
+  String? _lastFailCode;
+
+  /// TEST-ONLY port displacement (production is ALWAYS 0 — the
+  /// evidence-locked 1819/1820/1821 map). `flutter test` runs every file
+  /// in its own isolate but ONE process: the suite's fake SOCKS servers
+  /// and the cross-file adapter walks share the very ports the real app
+  /// pins. A test that needs a port DEAD (a core-failure walk) or a port
+  /// EXCLUSIVE (a deterministic connect schedule) displaces its walk off
+  /// the pinned map; nothing else in the suite ever binds the displaced
+  /// numbers, so no parallel-file listener or stray probe can poison it.
+  final int portOffset;
+
+  /// v4.32 — the SMART scorecard: engine-owned truth (attempts, failure
+  /// streaks, EWMA probe ping) ordering the plain-Aether candidates. The
+  /// store hands the SAME instance it later restores from disk (an
+  /// in-place [SmartScorecard.loadFrom] keeps the reference live).
+  final SmartScorecard _scorecard;
+
+  static const MethodChannel _channel = MethodChannel('zedvpn/engine');
+
+  /// v4.41 (round 17, item 4) — the launchable-app list for the per-app
+  /// tunneling picker (label + package). Android only; every other
+  /// platform (and tests) reports an empty list — the routing page hides
+  /// the section there.
+  static Future<List<InstalledApp>> installedApps() async {
+    try {
+      final raw = await _channel
+          .invokeMethod<List<Object?>>('installedApps');
+      return (raw ?? const [])
+          .map((e) => InstalledApp.fromMap(e as Map<Object?, Object?>))
+          .toList(growable: false);
+    } on PlatformException {
+      return const [];
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  /// Listener-bind budget: the core binds its listeners at START for every
+  /// mode (lib.rs L128) — this wait is a cheap sanity bound; the real
+  /// end-to-end wait lives in the probe-retry loop below.
+  static const Duration _listenerBudget = Duration(seconds: 120);
+
+  /// Lantern: the sidecar's autoconnect budget (CoreSettings
+  /// .lanternConnectSecs, default 180 s — Radiance fetches its config, then
+  /// dials); its listener appears only after that, so the wait gets 20 s
+  /// of slack on top.
+  Duration get _lanternListenerBudget => Duration(
+        seconds: (_config?.coreSettings.lanternConnectSecs ?? 180) + 20,
+      );
+  static const Duration _tunnelUpBudget = Duration(seconds: 30);
+
+  /// v4.37 — the Linux desktop tunnelUp budget: the helper path shows a
+  /// Polkit password prompt DURING the up wait (pkexec can sit on the
+  /// dialog for minutes), so the budget widens to the permission round's
+  /// own 180 s — the exact precedent of `_permissionBudget` for Android's
+  /// VPN consent dialog. Every other platform (Windows zeptun, Android
+  /// VpnService, tests) keeps the 30 s default.
+  static bool get _isLinuxDesktopEngine =>
+      Platform.isLinux &&
+      Platform.environment['ZEDVPN_DESKTOP_ENGINE'] == '1';
+  Duration get _tunnelUpWaitBudget =>
+      _isLinuxDesktopEngine ? _permissionBudget : _tunnelUpBudget;
+  static const Duration _probeTimeout = Duration(seconds: 20);
+  static const Duration _permissionBudget = Duration(seconds: 180);
+  /// v4.19 — how often the connect walk re-checks the core's health while
+  /// waiting (owner device test #2: the app must FOLLOW the core — a core
+  /// that dies during registration must fail the walk with the CORE's own
+  /// error, not a generic listener timeout).
+  static const Duration _coreHealthInterval = Duration(seconds: 1);
+
+  /// v4.20 — pause between end-to-end probe attempts. The chain/only
+  /// listeners are held-bound BEFORE their inner protocol is ready (a
+  /// SOCKS greeting on them simply hangs — socks.rs L1931 test) — the walk
+  /// RETRIES the probe until the mode's own ready budget runs out instead
+  /// of failing on the first 20 s attempt (owner: «تور وصل نمیشه»,
+  /// «سایفون وصل نمیشه» — both were this walk bug, not core failures).
+  static const Duration _probeRetryInterval = Duration(seconds: 2);
+
+  /// v4.21 — how long the walk waits for the previous session's SOCKS
+  /// port to come free after a cancel (bind-race guard). The job's abort
+  /// is asynchronous on the Rust runtime; 4 s is generous — a listener
+  /// release takes milliseconds once the task is polled.
+  static const Duration _portFreeBudget = Duration(seconds: 4);
+
+  /// v4.21 — how long a DISCONNECT waits for the core job to reach `done`
+  /// after `jobCancel` before freeing the registry entry (the v4.19 code
+  /// waited only 1 s — a slow abort left the job running with its
+  /// listeners bound while the UI already showed `disconnected`, and the
+  /// NEXT connect lost the bind race).
+  static const Duration _cancelGrace = Duration(seconds: 5);
+
+  // ---- IAPE (docs/iape.md) — the v4.34 SMART TOUR (connect + measure
+  // EVERY candidate, then reconnect the winner: up to 6 × 25 s plus the
+  // measurement phases) is REPLACED by the engine's history-ranked,
+  // first-good-wins walk with adaptive per-candidate windows. ----------
+
+  /// How long a degraded session gets to recover on its own before the
+  /// failover policy acts.
+  static const Duration _recoveryGrace = Duration(seconds: 20);
+
+  /// v4.34 — a trace failure over a LIVE listener is DEGRADED, not dead
+  /// (tor circuits legitimately exceed the 20 s trace budget while real
+  /// traffic flows — owner round 10: «روی حالت تور اپ میره روی اتصال مجدد
+  /// ولی اتصال برقراره و دیتا داره جا به جا میشه»). This many
+  /// CONTINUOUS degraded ticks (~5 s each) still declare the session
+  /// unhealthy — a tunnel that cannot complete a single trace for a
+  /// minute is genuinely unusable, whatever the listener says.
+  static const int _degradedTicksBudget = 12;
+
+  /// UI polish 12-11 (owner: «پینگ به صورت مداوم اندازه گیری میشه و
+  /// دیتا مصرف میکنه») — the in-tunnel trace is the only part of the
+  /// stats tick that spends tunnel data, so it no longer rides EVERY 5 s
+  /// tick: the core-liveness poll, the TUN counters and a LOCAL listener
+  /// check still run every tick (zero tunnel bytes), the end-to-end trace
+  /// runs on the first tick and then every [_traceEveryTicks]-th one
+  /// (~30 s). Once a trace fails (or the listener refuses) every tick
+  /// traces again until the session recovers, so the v4.34 graded-health
+  /// budgets are unchanged; a refused listener is also caught by the
+  /// 2-strike rule on the local ticks.
+  /// The home ping readout is no longer fed by this tick at all — see
+  /// [measurePing].
+  static const int _traceEveryTicks = 6;
+
+  /// One on-demand ping (the store's post-connect sample and the user's
+  /// tap-to-refresh) — a short budget: a readout, not a health verdict.
+  static const Duration _pingProbeTimeout = Duration(seconds: 10);
+
+  /// v4.34 — how many times the Tor exit-country resolution may retry
+  /// from the stats tick (the walk-time fetch races the circuit build;
+  /// owner round 10: Tor showed «انتخاب خودکار» while the exit was
+  /// actually the Netherlands).
+  /// v4.40 — raised 4 → 10 (owner round 15: tor AUTO kept showing «خودکار»
+  /// after connect): with the ip-api fallback each retry now has TWO
+  /// independent resolvers, and a slow Tor circuit deserves more than
+  /// ~20 s of chances while the connection itself works fine.
+  static const int _exitResolveMaxTries = 10;
+
+  /// The end-to-end ready budget per effective mode, mirroring the core's
+  /// own timeouts (psiphon.rs READY_TIMEOUT 180 s; tor.rs DIRECT_PROBE 75 s
+  /// + BRIDGE_PROBE 360 s; plain WARP = registration + scan ≈ listener
+  /// budget). v4.31 — the family TIMEOUT settings widen their own budget
+  /// (the app must never give up on a core it is still giving time to).
+  ///
+  /// v4.44 (the owner's round 7, the WireGuard report: «پروتکل وایرگارد
+  /// متصل نمیشه … همین هسته در اپ دیگه به راحتی وصل میشه») — the PLAIN
+  /// budget now follows the CHOSEN SCAN PROFILE's own deadline: the core's
+  /// scanners run to profile-dependent overall deadlines (prober.rs /
+  /// wg_prober.rs: turbo 45/30 s · balanced 120/80 s · verified 60/60 s ·
+  /// ironclad 180/180 s · thorough 300/250 s — MASQUE/WG), and the old
+  /// FIXED 120 s probe budget killed the walk WHILE THE CORE WAS STILL
+  /// SCANNING for every pick deeper than verified (balanced-MASQUE,
+  /// ironclad, thorough) — the walk failed, the retry restarted the scan
+  /// from zero, and the user saw «متصل نمیشه» + «برنامه هی متوقف میشه»
+  /// while the same core connected fine under its own defaults elsewhere.
+  static Duration readyBudget(ProtocolId mode,
+      {CoreSettings? core, int? scanSpeed}) {
+    Duration atLeast(Duration base, int? userSecs) => userSecs == null
+        ? base
+        : base < Duration(seconds: userSecs + 30)
+        ? Duration(seconds: userSecs + 30)
+        : base;
+    return switch (mode) {
+      ProtocolId.torChain ||
+      ProtocolId.torReverse ||
+      ProtocolId.torOnly => atLeast(
+        const Duration(seconds: 360),
+        core?.torBridgeSecs == 360 ? null : core?.torBridgeSecs,
+      ),
+      ProtocolId.psiphonChain ||
+      ProtocolId.psiphonReverse ||
+      ProtocolId.psiphonOnly => atLeast(
+        const Duration(seconds: 210),
+        core?.psiphonReadySecs == 180 ? null : core?.psiphonReadySecs,
+      ),
+      _ => scanAwarePlainBudget(scanSpeed),
+    };
+  }
+
+  /// v4.44 — the core's own scan deadlines per profile (the MAX of the
+  /// MASQUE (prober.rs) and WireGuard (wg_prober.rs) strategies — evidence
+  /// in each file's strategy() table) + 45 s of headroom for the WARP-API
+  /// registration, the tunnel handshake and the first serve; never below
+  /// the historical 120 s floor so nothing tightens.
+  static Duration scanAwarePlainBudget(int? scanSpeed) {
+    final deadline = switch (AetherArguments.scanProfile(scanSpeed ?? 5)) {
+      'turbo' => const Duration(seconds: 45),
+      'balanced' => const Duration(seconds: 120),
+      'verified' => const Duration(seconds: 60),
+      'thorough' => const Duration(seconds: 300),
+      _ => const Duration(seconds: 180), // ironclad
+    };
+    const headroom = Duration(seconds: 45);
+    const floor = Duration(seconds: 120);
+    final budget = deadline + headroom;
+    return budget < floor ? floor : budget;
+  }
+
+  final Duration _statsInterval;
+  final AetherCoreApi Function()? _coreFactory;
+  final StreamController<EngineEvent> _controller =
+      StreamController<EngineEvent>.broadcast();
+
+  /// v4.21 — monotonic tunnel-session stamp. Every `startVpn` carries a new
+  /// id; the service echoes it on every event it emits, and Dart DROPS
+  /// events from any session other than the current one (a stale service
+  /// instance being torn down after a quick reconnect used to deliver a
+  /// late `down/destroy` that failed the NEW walk: owner device-test
+  /// «در حالت تونل … ارور tunnelStartFailed / destroy»).
+  int _tunnelSession = 0;
+
+  /// v4.26 — the tunnel session WE tore down ourselves (a user disconnect
+  /// or a walk cleanup). The service's asynchronous `onDestroy` emits its
+  /// `down: destroy` event whenever the system gets around to processing
+  /// the stop — which can land long after [disconnect] already finished and
+  /// reset `_disconnecting`. Without this stamp that late event surfaced as
+  /// a spurious `failed(tunnelDown)` right after a clean disconnect (owner
+  /// device-test round 4).
+  int? _tornDownTunnelSession;
+
+  /// v4.26 — monotonic WALK generation. Every user action (connect or
+  /// disconnect) bumps it; a walk captures the value at its start and is
+  /// STALE the moment the field moves. This replaces the old boolean
+  /// `_disconnecting` walk-cancellation, whose flag was reset by the
+  /// disconnect's own completion and wiped again by the next connect:
+  ///  * a cancelled walk kept polling for up to its full budget (120 s
+  ///    listener / 360 s tor probe) and then emitted a late `failed`;
+  ///  * its failure-path cleanup could STOP THE NEXT SESSION's service and
+  ///    cancel its job (the «retry after cancel randomly dies» bug);
+  ///  * worst of all, a cancel landing during the walk's own startup
+  ///    cleanup was LOST — `_disconnecting` was already reset when the
+  ///    walk resumed, so it went on to startVpn + coreStart and CONNECTED
+  ///    anyway: a live tunnel with the UI showing «disconnected» that only
+  ///    a force-close could end (owner: «فقط اتصال هسته اول قطع میشه و
+  ///    همچنان تونل برقراره»).
+  int _walkGeneration = 0;
+
+  /// True when [gen] is no longer the live walk generation.
+  bool _stale(int gen) => gen != _walkGeneration;
+
+  /// v4.26 — re-entrancy guard for the 5 s stats ticker (a 20 s probe used
+  /// to stack up to four concurrent probes on one core).
+  bool _ticking = false;
+
+  /// v4.34 — CONTINUOUS degraded-health ticks (trace failing while the
+  /// SOCKS listener still answers). See [_degradedTicksBudget].
+  int _degradedTicks = 0;
+
+  /// v4.34 — Tor exit-country resolution attempts this session (the
+  /// tick-driven retries; see [_exitResolveMaxTries]).
+  int _exitResolveTries = 0;
+
+  /// UI polish 12-11 — ticks since the ticker started (the trace cadence)
+  /// and whether the last trace still reported a pseudo-country exit
+  /// that the Onionoo/ip-api resolution has not answered yet (while it
+  /// is pending, every tick traces again so the real country still lands
+  /// as fast as before).
+  int _tickCount = 0;
+  bool _exitPseudoPending = false;
+  bool _exitResolved = false;
+
+  /// The generation the current ticker belongs to (dropped with its walk).
+  int? _tickerGeneration;
+
+  EngineConfigSource? _config;
+  AetherCoreApi? _core;
+  int? _jobId;
+
+  /// SNI Scanner 2.1: this adapter's hold on the shared process-environment
+  /// gate ([AetherProcessGate]). It is taken before
+  /// `clearAetherEnvironment()` and kept while a core job may read the
+  /// environment: Aether 2.5.0 settings.rs falls back to `getenv` for
+  /// every key its CLI did not set, for the whole run. It is released once
+  /// no job is left ([_releaseEnvLeaseIfIdle]). Taking it preempts a
+  /// running SNI probe (cancelled at once; bounded wait).
+  AetherGateLease? _envLease;
+
+  /// Releases [_envLease] when no core job remains. Idempotent.
+  void _releaseEnvLeaseIfIdle() {
+    if (_jobId != null) return;
+    final lease = _envLease;
+    _envLease = null;
+    lease?.release();
+  }
+
+  Timer? _ticker;
+  int _probeStrikes = 0;
+  bool _connecting = false;
+  bool _disconnecting = false;
+
+  /// r31 — the Windows bypass relay is up for the current session.
+  bool _bypassRelayActive = false;
+  Completer<bool>? _tunnelUp;
+
+  /// v4.20 — the platform's own reason a tunnel came down during the walk
+  /// ("establish-failed", "start-threw:…", zeptun rc…) — carried into the
+  /// tunnelStartFailed message so the failed screen can NAME the stage
+  /// (owner: the tunnel failure was previously an anonymous miss).
+  String? _tunnelDownReason;
+
+  /// v4.20 — liveness of the tunnel leg while the walk is in flight: a
+  /// service that dies between 'up' and Connected must NOT be papered over
+  /// by a probe that only ever tests the LOCAL SOCKS listener.
+  bool _tunnelAlive = false;
+  Completer<bool>? _permissionAnswer;
+  int _activePort = 1819;
+  ConnectionMode _activeMode = ConnectionMode.proxy;
+
+  @override
+  Stream<EngineEvent> get events => _controller.stream;
+
+  @override
+  void bind(EngineConfigSource config) {
+    _config = config;
+    _channel.setMethodCallHandler(_onPlatformCall);
+    _resyncAfterRestart();
+  }
+
+  // ---- v4.40: the desktop window/tray hooks ---------------------------------
+  //
+  // The native runners route the close button and the tray menu's toggle
+  // entry into Dart as method calls; the DesktopWindowBridge registers
+  // itself here (main()). Null on Android and in the test hosts — the
+  // events simply never fire.
+  static void Function()? onWindowCloseRequested;
+  static void Function()? onTrayToggleConnection;
+
+  /// v4.41 (round 17, item 12) — the Android connection notifications'
+  /// «قطع اتصال» action (ZedVpnVpnService / CoreHoldService): the store
+  /// owns the full teardown (core + TUN + hold service + state machine),
+  /// exactly like the desktop tray toggle. Wired in main().
+  static void Function()? onNotificationDisconnect;
+
+  /// v2.1.0 — the quick-settings tile / home widget quick-connect (the
+  /// activity's `quickConnect` method call on a live engine): the store's
+  /// own connect() runs the walk. Wired in main().
+  static void Function()? onQuickConnect;
+
+  // ---- v1.0.1: the phone surfaces (QS tile + home-screen widget) -------
+
+  /// The launch-intent quick-connect ask (the widget's «اتصال» button and
+  /// the QS tile launch MainActivity with the extra; the activity parks it
+  /// in its companion and Dart PULLS it — the coreJobId discipline, so a
+  /// handler that is not yet registered never loses the request).
+  /// False on the desktop runners and test hosts (unknown method →
+  /// notImplemented → the catch).
+  static Future<bool> takeQuickConnect() async {
+    try {
+      final answer = await _channel
+          .invokeMethod<Map<Object?, Object?>>('takeQuickConnect');
+      return answer?['connect'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The transient phases for the Android home widget: "connecting" while
+  /// the walk runs, "idle" when it fails. The steady states are pushed by
+  /// the holder services themselves (zeptun up / core-hold up / teardown);
+  /// a failed call (desktop, tests, no engine) is silently dropped — the
+  /// widget then simply keeps the services' truth.
+  static Future<void> pushWidgetState(String state) async {
+    try {
+      await _channel.invokeMethod<void>('widgetState', {'state': state});
+    } catch (_) {
+      // Surface-only — never fail an engine walk over a widget.
+    }
+  }
+
+  @override
+  Future<void> connect() async {
+    // v4.26 — a fresh user intent supersedes ANY residue: the generation
+    // bump invalidates a zombie walk from an already-cancelled session
+    // (the store's single-flight guard means the only walk that can still
+    // be unwinding here is one the user cancelled). There is deliberately
+    // NO `_connecting` early-return any more: that guard used to swallow
+    // the reconnect-after-cancel SILENTLY while the store had already
+    // entered `starting` — the app hung on «در حال اتصال» forever.
+    final gen = ++_walkGeneration;
+    _connecting = true;
+    _probeStrikes = 0;
+    _coreFailureDuringStart = null;
+    // v1.0.1 — the home widget rides along: the walk started, so the card
+    // shows the amber «در حال اتصال…» phase until a holder service flips
+    // it CONNECTED or the walk fails and [_emitFail] flips it back.
+    unawaited(pushWidgetState('connecting'));
+    try {
+      // v4.32 — SMART AUTO (app-layer, SMART_AUTO_SPEC.md): when the user
+      // opted into SMART and the committed tile is AUTO, the candidates
+      // run one-by-one (scorecard-ordered) instead of the core's fixed
+      // default resolution. Everything else — a manual tile (spec §7.6:
+      // never rewritten), a family mode (§6.7: excluded from the
+      // auto-set), AUTO without the SMART opt-in — takes the plain walk.
+      unawaited(_iapeEndSession(unexpected: false));
+      final config = _config;
+      if (config != null &&
+          config.protocolModeSmart &&
+          config.selectedProtocol == ProtocolId.auto) {
+        await _smartConnect(gen, config);
+      } else {
+        await _connectManualRecorded(gen);
+      }
+    } on AetherFfiException catch (e) {
+      if (!_stale(gen)) _emitFail(e.code, e.message);
+    } catch (e) {
+      if (!_stale(gen)) _emitFail('engineException', e.toString());
+    } finally {
+      // Only the LIVE walk may clear the flag — a stale walk's finally
+      // must not clobber a newer session's marker (event filtering reads
+      // it in _onPlatformCall).
+      if (!_stale(gen)) _connecting = false;
+    }
+  }
+
+  /// IAPE (docs/iape.md) — the Intelligent Auto walk. Replaces the v4.34
+  /// tour (connect + measure every candidate, then reconnect the best):
+  ///
+  ///  1. THE DECISION — the engine ranks the candidates from what this
+  ///     device really measured on THIS network (manual sessions count
+  ///     too), blended with similar networks, exploration for the little
+  ///     known, a circuit breaker for the repeatedly failing and the
+  ///     UDP/TCP restriction it inferred here. Pure CPU, microseconds —
+  ///     logged apart from the tunnel's own connect time.
+  ///  2. THE WALK — first good wins: candidates run in plan order, each
+  ///     inside its ADAPTIVE window (its own connect-time history; the
+  ///     family budget when unknown). The first one whose end-to-end
+  ///     probe passes IS the session — no measurement tour, no second
+  ///     reconnect. Never two VPN sessions at once.
+  ///  3. LEARNING — every attempt (success, failure, connect time, probe
+  ///     RTT) is recorded; the session's own stability, ping, throughput
+  ///     and CPU cost are recorded when it ends.
+  ///  4. Exhaustion fails honestly with the last reason (§7.5).
+  ///
+  /// [demote] — failover: the candidate that just dropped goes behind
+  /// its runner-up unless it is clearly better (hysteresis). [pinned] —
+  /// the policy chose "retry the same candidate".
+  Future<void> _smartConnect(
+    int gen,
+    EngineConfigSource config, {
+    String? demote,
+    IapeCandidate? pinned,
+  }) async {
+    final hub = _iape;
+    final h2 = config.coreSettings.h2Transport;
+    hub.engine.candidates = IapeCandidates.ladder(h2First: h2);
+    final ctx = await hub.readContext();
+    if (_stale(gen)) return;
+    final plan = hub.engine.plan(ctx, demote: demote);
+    final entries = pinned == null
+        ? plan.entries
+        : [
+            ...plan.entries.where((e) => e.candidate.key == pinned.key),
+            ...plan.entries.where((e) => e.candidate.key != pinned.key),
+          ];
+    _debugLog(
+      'IAPE plan (${plan.reason.name}, ${ctx.transport}/${ctx.ipFamily}, '
+      'decided in ${plan.decisionTime.inMicroseconds} µs): '
+      '${entries.map((e) => '${e.candidate.key}@${e.timeout.inSeconds}s').join(' → ')}',
+    );
+    var lastCode = 'smartExhausted';
+    var lastMsg = 'no candidate was ever attempted';
+
+    for (var i = 0; i < entries.length; i++) {
+      if (_stale(gen)) return; // cancelled / superseded — silent
+      final entry = entries[i];
+      final tile = IapeCandidates.tileOf(entry.candidate);
+      hub
+        ..livePick = entry.candidate
+        ..liveReason = i == 0
+            ? (pinned != null ? IapeReason.failover : plan.reason)
+            : IapeReason.failover;
+      _controller.add(EngineSmartAttempt(tile.tile, i + 1, entries.length));
+      final settings = tile.h2 == null || tile.h2 == h2
+          ? null
+          : (CoreSettings.fromJson(
+              (jsonDecode(jsonEncode(config.coreSettings.toJson())) as Map)
+                  .cast<String, dynamic>(),
+            )..h2Transport = tile.h2!);
+      var failed = false;
+      var probeMs = 0;
+      _lastFailCode = null;
+      final watch = Stopwatch()..start();
+      final ok = await _connectInner(
+        gen,
+        legOverride: tile.tile,
+        coreOverride: settings,
+        attemptWindow: entry.timeout,
+        autoSession: true,
+        onCandidateFail: (code, msg) {
+          lastCode = code;
+          lastMsg = msg;
+          failed = true;
+        },
+        onProbePing: (ping) => probeMs = ping,
+      );
+      watch.stop();
+      if (_stale(gen)) return; // cancelled mid-attempt — teaches nothing
+
+      if (ok || failed) {
+        hub.engine.recordAttempt(
+          ctx,
+          entry.candidate,
+          ok: ok,
+          connectMs: ok ? watch.elapsedMilliseconds : null,
+          probeMs: ok && probeMs > 0 ? probeMs : null,
+        );
+        // The v4.32 scorecard keeps its own (coarser) standings.
+        _scorecard.record(tile.tile, ok, ok && probeMs > 0 ? probeMs : null);
+        unawaited(saveScorecard(_scorecard));
+      }
+      if (ok) {
+        hub.engine.recordAutoOutcome(
+          entry.candidate,
+          hub.liveReason ?? plan.reason,
+          firstTry: i == 0,
+        );
+        unawaited(hub.flushNow());
+        _controller.add(EngineSmartResolved(tile.tile));
+        return;
+      }
+      hub.touch();
+      if (!failed) {
+        // The walk returned without failing or connecting — a stale-path
+        // return that already stayed silent; the loop stays silent too.
+        return;
+      }
+      if (lastCode == 'vpnPermissionDenied') return; // no candidate cures it
+      // The inter-attempt bind-race guard (v4.32): the failed candidate's
+      // listener aborts asynchronously; the next core must not race it.
+      await _waitForPortFree(gen, _activePort);
+      if (_stale(gen)) return;
+    }
+
+    hub.engine.recordAutoOutcome(null, plan.reason, firstTry: false);
+    unawaited(hub.flushNow());
+    hub
+      ..livePick = null
+      ..liveReason = null;
+    _emitFail(
+      'smartExhausted',
+      'Auto tried ${entries.length} candidates; the last failure was '
+      '$lastCode — $lastMsg',
+    );
+  }
+
+  /// A MANUAL connect, recorded: the engine learns from the user's own
+  /// picks exactly like from Auto (docs/iape.md §3). A permission/bridge
+  /// failure or a cancel teaches nothing about the protocol.
+  Future<void> _connectManualRecorded(int gen) async {
+    final config = _config;
+    final ctxFuture = _iape.readContext();
+    var probeMs = 0;
+    _lastFailCode = null;
+    final watch = Stopwatch()..start();
+    final ok = await _connectInner(gen, onProbePing: (p) => probeMs = p);
+    watch.stop();
+    if (_stale(gen) || config == null) return;
+    const notTheProtocol = {
+      'vpnPermissionDenied',
+      'notBound',
+      'platformBridgeMissing',
+      'engineNotWired',
+    };
+    if (!ok && (_lastFailCode == null || notTheProtocol.contains(_lastFailCode))) {
+      return;
+    }
+    final cand = IapeCandidates.ofTile(
+      config.selectedProtocol,
+      h2: config.coreSettings.h2Transport,
+    );
+    if (cand == null) return;
+    final ctx = await ctxFuture;
+    _iape.engine.recordAttempt(
+      ctx,
+      cand,
+      ok: ok,
+      connectMs: ok ? watch.elapsedMilliseconds : null,
+      probeMs: ok && probeMs > 0 ? probeMs : null,
+    );
+    _iape.touch();
+  }
+
+  /// A session reached Connected: start learning from it.
+  void _iapeBeginSession(
+    IapeCandidate? cand, {
+    required bool auto,
+    int? probePingMs,
+  }) {
+    if (cand == null) return;
+    final s = _IapeSession(
+      cand,
+      _iape.lastContext,
+      auto: auto,
+      tunnel: _activeMode == ConnectionMode.tunnel,
+    );
+    if (probePingMs != null && probePingMs > 0) s.onPing(probePingMs);
+    _iapeSession = s;
+    if (!auto) {
+      _iape
+        ..livePick = null
+        ..liveReason = null;
+    }
+    // CPU baseline (one channel call per session — never per tick).
+    if (cand.key != 'lantern') {
+      unawaited(_iape.processCpuMs().then((v) => s.cpuStartMs = v));
+    }
+  }
+
+  /// The session ended (user disconnect, a new connect, or a drop that the
+  /// failover replaced): record what was really observed. One write.
+  Future<void> _iapeEndSession({required bool unexpected}) async {
+    final s = _iapeSession;
+    if (s == null) return;
+    _iapeSession = null;
+    final up = s.uptime;
+    double? cpuPerMin;
+    final start = s.cpuStartMs;
+    if (start != null && up >= const Duration(minutes: 2)) {
+      final end = await _iape.processCpuMs();
+      if (end != null && end >= start) {
+        cpuPerMin = (end - start) / (up.inMilliseconds / 60000);
+      }
+    }
+    _iape.engine.recordSession(
+      s.ctx,
+      s.cand,
+      connected: up,
+      drops: s.drops,
+      avgPingMs: s.avgPing,
+      peakDownKbps: s.tunnel ? s.peakDownKbps : null,
+      peakUpKbps: s.tunnel ? s.peakUpKbps : null,
+      cpuMsPerMin: cpuPerMin,
+      recoveryMs: s.recoveryMs,
+    );
+    await _iape.flushNow();
+  }
+
+  /// The ticker declared the session unhealthy: the store shows
+  /// «reconnecting» at once (unchanged), and IAPE watches for a transient
+  /// recovery before any failover.
+  void _onHealthFailed() {
+    _emit(const EngineHealthProbeFailed());
+    final s = _iapeSession;
+    if (s == null || s.recovering) return;
+    s
+      ..drops += 1
+      ..recovering = true
+      ..dropAt = DateTime.now();
+    unawaited(_iapeRecover(s));
+  }
+
+  /// Transient grace: up to two cheap probes inside [_recoveryGrace]. A
+  /// probe that passes puts the session back (connecting → connected:
+  /// the session clock keeps its start, the UI never claims a fake
+  /// success — the probe really passed). Otherwise the failover policy.
+  Future<void> _iapeRecover(_IapeSession s) async {
+    final deadline = DateTime.now().add(_recoveryGrace);
+    for (final wait in const [Duration(seconds: 4), Duration(seconds: 10)]) {
+      await Future<void>.delayed(wait);
+      if (_disconnecting || _connecting || !identical(_iapeSession, s)) return;
+      if (!DateTime.now().isBefore(deadline)) break;
+      try {
+        final r = await TunnelProbe().trace(
+          port: _activePort,
+          timeout: const Duration(seconds: 6),
+        );
+        if (_disconnecting || _connecting || !identical(_iapeSession, s)) return;
+        if (r.pingMs >= 0) {
+          s
+            ..recovering = false
+            ..recoveryMs = DateTime.now().difference(s.dropAt!).inMilliseconds
+            ..onPing(r.pingMs);
+          _probeStrikes = 0;
+          _degradedTicks = 0;
+          _debugLog('IAPE: ${s.cand.key} recovered on its own '
+              'in ${s.recoveryMs} ms (transient)');
+          _emitState(VpnState.connecting);
+          _emitState(VpnState.connected);
+          return;
+        }
+      } catch (_) {
+        // still down — keep watching until the grace ends
+      }
+    }
+    if (_disconnecting || _connecting || !identical(_iapeSession, s)) return;
+    await _iapeFailover(s, coreDied: false);
+  }
+
+  /// Runs the failover policy for a session that did not recover. Returns
+  /// true when a recovery walk ran (it owns the outcome), false when the
+  /// policy declined (the caller keeps its own honest end state).
+  ///  * Auto: the engine decides retry-same / switch-next / give-up
+  ///    (hysteresis, minimum stable time, a switch budget per window);
+  ///  * Manual: the user's protocol is NEVER changed or restarted behind
+  ///    their back — the drop is recorded, the state stays honest.
+  /// Every user setting (exit country, Family Shield, DNS, routing) is the
+  /// same [EngineConfigSource] the first walk used.
+  Future<bool> _iapeFailover(_IapeSession s, {required bool coreDied}) async {
+    final config = _config;
+    if (config == null) return false;
+    // A MANUAL pick is never changed or silently restarted: the user's
+    // session keeps its honest end state (reconnecting / failed) and the
+    // drop is only LEARNED. Auto gets the engine's policy.
+    final action = s.auto
+        ? _iape.engine.onDegraded(s.ctx, s.cand, uptime: s.uptime)
+        : FailoverAction.giveUp;
+    _debugLog('IAPE failover: ${s.cand.key} → ${action.name} '
+        '(auto=${s.auto}, up ${s.uptime.inSeconds}s, coreDied=$coreDied)');
+    if (action == FailoverAction.giveUp) {
+      await _iapeEndSession(unexpected: true);
+      return false;
+    }
+    await _iapeEndSession(unexpected: true);
+    final gen = ++_walkGeneration;
+    _connecting = true;
+    _probeStrikes = 0;
+    _emitState(VpnState.connecting);
+    try {
+      if (s.auto &&
+          config.protocolModeSmart &&
+          config.selectedProtocol == ProtocolId.auto) {
+        await _smartConnect(
+          gen,
+          config,
+          demote: action == FailoverAction.switchNext ? s.cand.key : null,
+          pinned: action == FailoverAction.retrySame ? s.cand : null,
+        );
+      } else {
+        await _connectManualRecorded(gen);
+      }
+    } on AetherFfiException catch (e) {
+      if (!_stale(gen)) _emitFail(e.code, e.message);
+    } catch (e) {
+      if (!_stale(gen)) _emitFail('engineException', e.toString());
+    } finally {
+      if (!_stale(gen)) _connecting = false;
+    }
+    return true;
+  }
+
+  /// Runs ONE connect attempt. v4.32: returns whether the walk REACHED
+  /// Connected (every other path is a failure or a silent stale return).
+  /// [legOverride] pins the protocol tile (the SMART candidates);
+  /// v4.34 adds:
+  ///  * [coreOverride] — the SMART plan's per-variant core settings (the
+  ///    masque HTTP/2 vs HTTP/3 tour); null = the user's own settings;
+  ///  * [attemptWindow] — the SMART tour's SHORT per-candidate budget
+  ///    (listener wait + end-to-end probe share it via a common deadline);
+  ///    null = the full walk budgets;
+  ///  * [smartMeasure] — the tour's measurement attempts: the walk returns
+  ///    true right after the probe WITHOUT emitting Connected, starting
+  ///    the ticker or resolving the exit country (the tour owns the
+  ///    teardown; the user sees ONE Connected — the winner's);
+  /// [onCandidateFail] reroutes the failure emissions to the SMART loop
+  /// (which tries the next candidate instead of failing the session) —
+  /// EXCEPT permission denials, which no candidate can cure. [onProbePing]
+  /// hands the successful walk's probe latency to the scorecard.
+  Future<bool> _connectInner(
+    int gen, {
+    ProtocolId? legOverride,
+    CoreSettings? coreOverride,
+    Duration? attemptWindow,
+    bool smartMeasure = false,
+    void Function(String code, String message)? onCandidateFail,
+    void Function(int pingMs)? onProbePing,
+    bool autoSession = false,
+  }) async {
+    final config = _config;
+    if (config == null) {
+      _emitFail('notBound', 'the adapter was never bound to a config source');
+      return false;
+    }
+
+    /// The failure seam: the SMART loop swallows per-candidate failures
+    /// (it owns the terminal exhaustion event); everything else emits.
+    void fail(String code, String msg) {
+      _lastFailCode = code;
+      if (onCandidateFail != null && code != 'vpnPermissionDenied') {
+        onCandidateFail(code, msg);
+      } else {
+        _emitFail(code, msg);
+      }
+    }
+
+    // Stale-state hygiene: never start a second core over a live one.
+    // v4.21: this also WAITS for the previous session's listener port to
+    // come free (bind-race guard) — a freed-but-still-aborting job used to
+    // hold 127.0.0.1:1819 for a few scheduler turns and the fresh core
+    // died instantly on "address already in use".
+    final hadPreviousSession = _jobId != null;
+    await _hardCleanup();
+    // v4.26 — THE LOST-CANCEL FIX: a cancel that lands while this walk is
+    // parked in the cleanup above (or in the permission round-trip below)
+    // has already bumped the generation; the walk dies HERE, before any
+    // startVpn/coreStart — the old boolean flag was already reset by then
+    // and the walk went on to establish a tunnel nobody owned.
+    if (_stale(gen)) return false;
+
+    // v4.21 — the v4.20 chain/leg split is REVERTED to the single-knob
+    // selection (owner decree). The adapter still builds the core args in
+    // leg+overlay form; the dedicated family-leg option the v4.21 decree
+    // promised LANDED in v4.31 (see the leg line below).
+    final selection = config.selectedProtocol;
+    final overlay = selection.isTor || selection.isPsiphon ? selection : null;
+    // v4.32 — a SMART candidate PINNS the plain tile (legOverride); the
+    // walk's every mode/port/arg decision then reads the candidate.
+    final overridden = legOverride != null && overlay == null;
+    // v4.31 — the WARP leg under a family mode is the OWNER'S choice now
+    // (round 7: «انتخاب پروتکل هسته ایتر برای حالت های ترکیبی اور وارپ»;
+    // v4.21 deferred exactly this). Default stays the v4.19 fixed
+    // WireGuard leg; protocolArgs still forces MASQUE where the core
+    // refuses UDP-to-WARP legs on the TCP-only reverse modes.
+    // v4.31c — the leg is PER FAMILY (owner round 8: «قسمت پایه حالت های
+    // ترکیبی باید توی زیرمجموعه تنطیمات تور و سایفون قرار بگیره»): the
+    // tor family reads torLegProtocol, the psiphon family its own.
+    final leg = overridden
+        ? legOverride
+        : overlay == null
+        ? selection
+        : AetherArguments.legProtocolId(
+            overlay.isTor
+                ? config.coreSettings.torLegProtocol
+                : config.coreSettings.psiphonLegProtocol,
+          );
+    final modeId = AetherArguments.effectiveMode(leg, overlay);
+    final mode = TransportModes.byId(modeId);
+    final tunnel = config.connectionMode == ConnectionMode.tunnel;
+    final lantern = leg == ProtocolId.lantern;
+    _activeMode = config.connectionMode;
+    _activePort = mode.socksEndpoint.port + portOffset;
+
+    // v4.36 — the `-only` family modes (tor-only / psiphon-only) dial the
+    // internet DIRECTLY, and zeptun's Windows routing cannot exempt the
+    // app's own sockets from the TUN default route (Android exempts the app
+    // uid, Linux the exclude_uid rule) — v4.36..r30 refused them up-front
+    // (platformLimit). r31 — the exemption exists now: the runner's BYPASS
+    // RELAY (desktop_shared/windows_net.cpp) is a loopback SOCKS5 server
+    // whose sockets are pinned to the physical uplink (IP_UNICAST_IF), and
+    // the core dials through it as its upstream proxy (arti's channel
+    // proxy / psiphon's UpstreamProxyURL) — loopback never enters the TUN.
+    // r32 (Tor round) — the reverse family joins the relay; `_windowsRouting`
+    // is Platform.isWindows outside tests (the same seam the routing area
+    // uses), so the walk tests can prove the relay reaches the core args.
+    final bypassRelay = AetherArguments.needsWindowsBypassRelay(
+      windows: _windowsRouting,
+      tunnel: tunnel,
+      overlay: overlay,
+    );
+    // «Tor over WARP» on Windows: aether = WARP leg only, tor.exe on top
+    // (Se7en-Pro pattern; see tor_exe.dart). 1820 stays the session port
+    // (_activePort above), now served by tor.exe — the system proxy, zeptun
+    // and the hybrid policy are handed exactly the ports they had before.
+    final externalTor = AetherArguments.usesExternalTor(
+      windows: _windowsRouting,
+      overlay: overlay,
+    );
+
+    // Lantern ships as the Android sidecar (liblantern.so in jniLibs) and,
+    // since round 32, as lantern.exe beside zedvpn.exe on Windows (the
+    // runner's lanternStart/Stop/Status/Control). Linux has no Lantern
+    // build yet — fail honestly there.
+    if (lantern && !LanternPlatform.supported) {
+      fail(
+        'platformLimit',
+        'Lantern is built for Android and Windows only in this version',
+      );
+      return false;
+    }
+
+    // v4.21 — bind-race guard: after a previous session, wait until its
+    // SOCKS port actually refuses connections before the new coreStart
+    // (the old job's abort is asynchronous on the Rust runtime).
+    if (hadPreviousSession) {
+      await _waitForPortFree(gen, _activePort);
+      if (_stale(gen)) return false;
+    }
+
+    // --- 1. VPN permission (tunnel mode only) — asked BEFORE any core work
+    // so a denial wastes no registration. The store is in `starting`.
+    if (tunnel && !await _ensureVpnPermission(gen)) {
+      if (_stale(gen)) return false; // cancelled mid-dialog — cancel owns the end
+      if (!_disconnecting) {
+        fail('vpnPermissionDenied', 'the VPN permission was not granted');
+      } else {
+        _emitState(VpnState.disconnected);
+      }
+      return false;
+    }
+    if (_stale(gen)) return false;
+
+    // v4.34 — the SMART tour's SHORT window: the clock starts AFTER the
+    // permission round-trip (a user dialog is not the candidate's fault)
+    // and bounds the tunnel-up + listener wait + end-to-end probe alike.
+    final DateTime? windowEnd = attemptWindow == null
+        ? null
+        : DateTime.now().add(attemptWindow);
+
+    // --- 1a. Family Shield 2.1 — arm (or disarm) the loopback gate ONCE for
+    // this session, BEFORE the VpnService starts. zeptun's SOCKS5 client
+    // reads its RFC 1929 credentials (LoopbackSession.current) when startVpn
+    // builds its TOML, and the cores (Psiphon's LocalProxyPassword, the
+    // Lantern sidecar's --socks-auth-file) read the secret FILE when they
+    // start. Arming after startVpn (the old order: 1b, then the arm in 2L /
+    // the core section) rotated the secret UNDER a running zeptun: it kept
+    // presenting the PREVIOUS session's secret (or none on the first
+    // connect), Psiphon and Lantern answered every flow's auth with failure
+    // and no traffic passed, while Aether/Tor listeners — which admit zeptun
+    // as their own process whatever it presents — kept working. Device log
+    // 0ee47b644975: «zeptun up … loopback-gate=armed» always preceded
+    // «ZedVpnGate: loopback gate armed (session secret rotated)».
+    final gateFile = await _armLoopbackGate(tunnel);
+    if (_stale(gen)) return false;
+
+    // --- 1b. v4.20 (tunnel mode): the VpnService comes up FIRST, before the
+    // core work. A foreground-service start is only legal while the app is
+    // visible — the old order (core → up-to-120 s listener wait → startVpn)
+    // raced the user backgrounding/locking the screen mid-walk and died
+    // with ForegroundServiceStartNotAllowedException (owner: «اپ هنوز هم در
+    // حالت تونل مشکل داره و وصل نمیشه»). zeptun tolerates a not-yet-serving
+    // SOCKS target exactly like the core tolerates early clients (the
+    // greeting is held), so bringing the TUN up early is safe — it is the
+    // standard "connecting…" state every VPN app shows.
+    if (tunnel) {
+      // v4.26 — the walk holds its completer in a LOCAL: a concurrent
+      // disconnect completes/nulls the FIELD, and the old `_tunnelUp!`
+      // re-read crashed the walk with a null-check TypeError that raced
+      // the cancel's terminal state.
+      final tunnelUp = Completer<bool>();
+      _tunnelUp = tunnelUp;
+      _tunnelDownReason = null;
+      _tunnelAlive = false;
+      _tunnelSession++; // v4.21 — events from older sessions are dropped
+      _tornDownTunnelSession = null; // v4.26 — this session is live
+      // r32 (item 13) — Windows: the routing area reaches the native side
+      // (TUN excludes for the [direct] ranges, PAC/bypass for its names).
+      final directRoutes = _windowsRouting
+          ? await composeDirectRoutes(config)
+          : null;
+      if (_stale(gen)) return false;
+      try {
+        await _channel.invokeMethod<void>('startVpn', {
+          'directRoutes': ?directRoutes,
+          'port': _activePort,
+          'session': _tunnelSession,
+          // v4.31 — the mode's UDP capability: every tor/psiphon family
+          // mode is TCP-only (the core's socks listener ACCEPTS the UDP
+          // ASSOCIATE and then silently drops every non-DNS datagram), so
+          // zeptun is configured with `udp = "disabled"` — it then
+          // answers the device's UDP flows with ICMP port-unreachable
+          // (apps fall back to TCP immediately) instead of blackholing
+          // them (owner round 7: the psiphon tunnel «به مقدار دیتا رد و
+          // بدل میشه و بعد دویاره دیتایی رد نمیشه» while the same port's
+          // proxy worked).
+          // Lantern — the user's UDP switch (settings › Lantern › Tunnel).
+          'tcpOnly': mode.tcpOnly ||
+              (lantern && !config.coreSettings.lanternUdp),
+          // v4.41 (round 17, item 4) — the per-app tunneling pick:
+          // 'all' | 'allow' | 'disallow' + the selected packages. The
+          // service applies them to the VpnService Builder (allow-list /
+          // disallow-list); a mode change restarts the TUN exactly like a
+          // port change (see ZedVpnVpnService).
+          // v1.1.0 — hybrid per-tunnel routing: for a hybrid protocol the
+          // policy (both real listeners + the user's rules for THIS
+          // profile) rides the start; the patched zeptun asks the native
+          // engine per flow. null for every single-tunnel protocol, which
+          // keeps the unchanged single-upstream tunnel.
+          if (HybridRouting.isHybrid(modeId))
+            'hybridRouting': HybridRouting.policyJson(
+              modeId,
+              config.hybridRulesFor(modeId),
+              portOffset: portOffset,
+            ),
+          // Traffic Analytics — the profile this tunnel's usage is booked
+          // under (the effective mode's protocol id; a hybrid policy also
+          // carries it). Routes of a single-tunnel mode = this id.
+          'analyticsProfile': modeId.name,
+          'appTunnelMode': config.appTunnelMode.name,
+          'appTunnelApps':
+              config.appTunnelApps.toList(growable: false),
+          // v4.38 — the psiphon TUNNEL data-path root cause (owner round
+          // 13 addendum: proxy works, tunnel shows Connected but exchanges
+          // no data, in every version). The psiphon family's SOCKS target
+          // (1821 relay → psiphon's local proxy, or 1819 handed to psiphon
+          // in -only mode) is goptlib — psiphon/common/goptlib/socks.go
+          // `socksFlushReadBuffer` treats ANY byte buffered after a SOCKS
+          // message as a fatal error and closes the connection. zeptun's
+          // desktop/mobile defaults pipeline the handshake (greeting+
+          // request in one write; pooled connections always) and attach
+          // optimistic data to the request — every TCP flow of the tunnel
+          // died right there, while the walk's own probe speaks strictly
+          // sequential SOCKS5 and passed. The fix: `pipeline = false` +
+          // `optimistic_data = false` in the zeptun TOML for exactly the
+          // modes whose listener terminates on goptlib (psiphonChain +
+          // psiphonOnly). The tor family (1820/1819 served by aether's own
+          // sequential socks.rs) and every plain WARP leg are untouched —
+          // evidence: scripts/psiphon_socks_pipeline_check.py (byte-level
+          // replay of both sides) + LINUX_RUNTIME_AND_TUNNEL_FIX_REPORT.md.
+          // Lantern joins them when its compatible-handshake switch is on
+          // (default): Telegram stalled on the TUN while its own
+          // sequential SOCKS client on 1822 connected at once.
+          'socksStrict':
+              overlay == ProtocolId.psiphonChain ||
+              overlay == ProtocolId.psiphonOnly ||
+              (lantern && config.coreSettings.lanternStrictSocks),
+        });
+      } on PlatformException catch (e) {
+        if (!_stale(gen)) {
+          await _hardCleanup();
+          fail('vpnStartFailed', '${e.code}: ${e.message}');
+        }
+        return false;
+      } on MissingPluginException {
+        if (!_stale(gen)) {
+          await _hardCleanup();
+          fail(
+            'platformBridgeMissing',
+            'the zedvpn/engine platform channel is not available in this build',
+          );
+        }
+        return false;
+      }
+      if (_stale(gen)) return false; // cancelled mid-start — straggler-safe (Kotlin gate)
+      final up = await tunnelUp.future.timeout(_tunnelUpWaitBudget, onTimeout: () {
+        return false;
+      });
+      _tunnelUp = null;
+      _tunnelAlive = up;
+      if (!up) {
+        if (_stale(gen)) return false; // cancelled mid-tunnel (#3)
+        await _hardCleanup();
+        fail(
+          'tunnelStartFailed',
+          _tunnelDownReason ?? 'zeptun did not come up',
+        );
+        return false;
+      }
+      if (_stale(gen)) return false;
+    }
+
+    // --- 2L. LANTERN (feature/lantern-core): a standalone core, NOT an
+    // Aether mode. The sidecar (jniLibs/liblantern.so, native/lanternbridge)
+    // is spawned by the platform side with --autoconnect; its loopback
+    // SOCKS listener on 1822 only comes up once Radiance has connected to
+    // Lantern's public servers, so the shared listener wait + end-to-end
+    // probe below gate Connected exactly like every Aether mode. The walk
+    // FOLLOWS the sidecar: a sidecar that exits fails the walk with its own
+    // exit status (see [_pollCoreOnce]).
+    if (lantern) {
+      if (_stale(gen)) return false;
+      _emitState(VpnState.connecting);
+      final paths = await _paths();
+      if (_stale(gen)) return false;
+      // the loopback gate was armed for this session in step 1a (before
+      // startVpn): the sidecar reads the same secret file zeptun's
+      // credentials came from — never rotate it here.
+      final started = await _startLantern(
+        paths.filesDir,
+        socksAuthFile: gateFile,
+      );
+      if (_stale(gen)) {
+        await _stopLantern();
+        return false;
+      }
+      if (started != null) {
+        await _hardCleanup();
+        fail('lanternStartFailed', started);
+        return false;
+      }
+      if (!tunnel) {
+        try {
+          await _channel.invokeMethod<void>(
+            'startCoreHold',
+            {'port': _activePort},
+          );
+        } on PlatformException {
+          // proxy still works while the app is foregrounded
+        } on MissingPluginException {
+          // no platform (tests)
+        }
+        if (_stale(gen)) return false;
+        _emitProxyEndpoint(modeId, mode.tcpOnly);
+      }
+    } else {
+      // --- 2. Aether in-process (embedded core, architecture B+).
+      if (_stale(gen)) return false; // a cancel must never hear `connecting`
+      _emitState(VpnState.connecting);
+
+      // v4.21 — PROCESS-ENVIRONMENT HYGIENE (the engineClosed fix). The
+      // in-process core's CLI parser only ever SETS `AETHER_*` variables
+      // (cli.rs), so without this cleanup session N+1 inherited session N's
+      // mode — e.g. the core's own reverse-mode leftovers AETHER_UPSTREAM +
+      // AETHER_MASQUE_HTTP2 pointing at a dead carrier — and died during
+      // startup (owner: «بعد از خروج از اپ … دیگه اپ وصل نمیشه … ارورش هم
+      // اینه: engineClosed»). Clear the whole inventory first; the fresh
+      // argument list re-sets exactly what this mode needs.
+      // SNI Scanner 2.1: own the process environment before touching it.
+      // A running SNI probe is preempted (its FFI job cancelled) and the
+      // walk waits for it to restore its plants; the wait is bounded
+      // (AetherProcessGate.coreWaitBudget), so a connect never hangs here.
+      final held = _envLease;
+      if (held == null || !held.isCurrent) {
+        _envLease = await AetherProcessGate.instance.acquireForCore();
+      }
+      if (_stale(gen)) {
+        _releaseEnvLeaseIfIdle();
+        return false;
+      }
+      clearAetherEnvironment();
+
+      // v4.22 — the tor family's log verbosity is ENV-ONLY in the pinned
+      // core (AETHER_TOR_LOG, cli.rs L432): injected AFTER the inventory
+      // cleanup above, exactly like the fresh arg list re-sets its selects.
+      if (overlay != null &&
+          overlay.isTor &&
+          !externalTor &&
+          config.coreSettings.torLog != TorLogLevel.info) {
+        setAetherEnvVar('AETHER_TOR_LOG', config.coreSettings.torLog.name);
+      }
+      // v4.31 — the family TIMEOUTS are env-only too (cli.rs L423-428):
+      //  * tor: the plain-direct budget (AETHER_TOR_DIRECT_SECS, default
+      //    75) and the per-bridge budget (AETHER_TOR_BRIDGE_SECS, 360) —
+      //    owner round 7's «تنظیمات بیشتر»;
+      //  * psiphon: the ready budget (AETHER_PSIPHON_READY_SECS, 180) — the
+      //    walk's own budget widens with it (see readyBudget) so the app
+      //    never fails a psiphon the core itself is still given time to
+      //    bring up.
+      if (overlay != null && overlay.isTor && !externalTor) {
+        if (config.coreSettings.torDirectSecs != 75) {
+          setAetherEnvVar(
+            'AETHER_TOR_DIRECT_SECS',
+            '${config.coreSettings.torDirectSecs}',
+          );
+        }
+        if (config.coreSettings.torBridgeSecs != 360) {
+          setAetherEnvVar(
+            'AETHER_TOR_BRIDGE_SECS',
+            '${config.coreSettings.torBridgeSecs}',
+          );
+        }
+      }
+      if (overlay != null && overlay.isPsiphon) {
+        if (config.coreSettings.psiphonReadySecs != 180) {
+          setAetherEnvVar(
+            'AETHER_PSIPHON_READY_SECS',
+            '${config.coreSettings.psiphonReadySecs}',
+          );
+        }
+      }
+
+      final core = _core =
+          _coreFactory == null ? AetherCore.open() : _coreFactory();
+      final paths = await _paths();
+      // Family Shield 2.1 — the loopback gate was armed (or disarmed) for
+      // this session in step 1a, before startVpn handed its credentials to
+      // zeptun; [gateFile] is that answer. Never re-arm here: a rotation now
+      // would leave zeptun on a stale secret.
+      // v4.41 (owner round 17, item 3) — the routing-area profile reaches the
+      // engine at last: the selected country's rules file is (re)written into
+      // the engine dir and planted as AETHER_ROUTES_FILE; the pinned core's
+      // RuleSet::from_env APPENDS its [direct]/[block] sections to the CLI
+      // rule lists (the user's own expert fields keep flowing through
+      // --route-block/--route-direct, untouched). A 'none' pick sets nothing
+      // — the pre-v4.41 behavior. Best-effort by design: a missing/unreadable
+      // profile must never kill a connect walk (the core only warns and runs
+      // with the user's own lists).
+      // Round 32 routing (Iran profile) — on a Windows TUNNEL the core gets
+      // no [direct] rules (see [coreDialsDirect]); the native front dials
+      // those targets over the physical uplink instead.
+      final coreDirect = coreDialsDirect(
+        isWindows: _windowsRouting,
+        tunnel: tunnel,
+      );
+      if (hasCountryRouteProfile(config.routingRegion)) {
+        try {
+          final routesPath = await materializeCountryRoutes(
+            filesDir: paths.filesDir,
+            region: config.routingRegion!,
+            withDirect: coreDirect,
+          );
+          if (routesPath != null) {
+            setAetherEnvVar('AETHER_ROUTES_FILE', routesPath);
+          }
+        } catch (error) {
+          debugPrint('country routes profile skipped: $error');
+        }
+      }
+      // r31 — the Windows bypass relay for the `-only` families, r32 also
+      // for the reverse family (see needsWindowsBypassRelay): started
+      // BEFORE the synchronous coreStart block.
+      int? relayPort;
+      if (bypassRelay) {
+        try {
+          final reply = await _channel.invokeMethod<Map<Object?, Object?>>(
+            'startBypassRelay',
+          );
+          relayPort = (reply?['port'] as num?)?.toInt();
+        } on PlatformException catch (e) {
+          fail(
+            'platformLimit',
+            'the direct leg for this family could not be exempted from the '
+            'tunnel: ${e.message ?? e.code}',
+          );
+          return false;
+        } on MissingPluginException {
+          relayPort = null; // a test host — the core keeps its own dial
+        }
+        _bypassRelayActive = relayPort != null;
+        if (_stale(gen)) return false;
+      }
+      // v4.34 — the SMART tour's variant settings (masque HTTP/2 vs HTTP/3)
+      // replace the user's own for THIS attempt only.
+      final effectiveCore = coreOverride ?? config.coreSettings;
+      // v4.26 — CRITICAL ordering: everything from here to coreStart below
+      // is SYNCHRONOUS (no await), so a cancel can never land between this
+      // staleness check and the job spawn — a walk that goes stale after the
+      // check but before coreStart would start a core that no cleanup ever
+      // cancels (the job id lands in the field only AFTER the spawn).
+      if (_stale(gen)) return false;
+      _jobId = core.coreStart(
+        AetherArguments.build(
+          protocol: leg,
+          chain: overlay,
+          countryCode: _resolveCountryPick(modeId, config),
+          scanSpeed: config.scanSpeed,
+          core: effectiveCore,
+          filesDir: paths.filesDir,
+          nativeLibraryDir: paths.nativeLibraryDir,
+          lyrebirdPath: paths.lyrebirdPath,
+          psiphonPath: paths.psiphonPath,
+          loopbackGateFile: gateFile,
+          routeDirectInCore: coreDirect,
+          externalTor: externalTor,
+        )..addAll(
+          relayPort == null
+              ? const <String>[]
+              : AetherArguments.bypassRelayArgs(relayPort),
+        ),
+      );
+      // v4.26 — record the job id on the PROCESS side (Kotlin companion):
+      // the Rust registry is process-scoped, so a RECREATED isolate can adopt
+      // this id on resync and actually cancel the core on disconnect (the
+      // orphaned-core bug: «باید اپ رو کلا بندی تا اتصال تونل قطع بشه»).
+      await _recordCoreJob();
+      if (_stale(gen)) return false;
+
+      // --- 2b. v4.19 (#7): proxy mode has no VpnService to hold the process,
+      // so swiping the app away used to kill the in-process core. A tiny
+      // foreground service (CoreHoldService) pins the process for the session
+      // and is torn down on disconnect. The tunnel mode already has
+      // ZedVpnVpnService in the foreground.
+      if (!tunnel) {
+        try {
+          await _channel.invokeMethod<void>(
+            'startCoreHold',
+            {'port': _activePort},
+          );
+        } on PlatformException {
+          // Hold failed — proxy still works while the app is foregrounded;
+          // the honest resync on the next start reports the truth.
+        } on MissingPluginException {
+          // no platform (tests) — nothing to hold
+        }
+        if (_stale(gen)) return false;
+        _emitProxyEndpoint(modeId, mode.tcpOnly);
+      }
+
+      // --- 2T. Windows «Tor over WARP»: WARP leg ready on 1819 (listener +
+      // SOCKS5 greeting + a real egress probe), THEN tor.exe over it until
+      // «Bootstrapped 100%». The shared listener wait + end-to-end probe
+      // below then gate Connected on 1820 exactly like every other mode.
+      if (externalTor) {
+        final torFailure = await _bringUpExternalTor(
+          gen,
+          leg: leg,
+          config: config,
+          filesDir: paths.filesDir,
+          torPath: paths.torPath,
+          windowEnd: windowEnd,
+        );
+        if (_stale(gen)) return false;
+        if (torFailure != null) {
+          await _hardCleanup();
+          fail(torFailure.$1, torFailure.$2);
+          return false;
+        }
+      }
+    }
+
+    // --- 3. Wait for the SOCKS listener of the SELECTED mode (no fallback,
+    // no guessing — prompt §12-الحاقیه). v4.19 (#2): while waiting, the
+    // walk FOLLOWS the core — a job that exits on its own fails the walk
+    // immediately with the core's own error (the core is the authority,
+    // owner: «اپ باید تابع هسته ایتر باشه و ناموفق بودن اتصال رو از هسته
+    // ایتر بگیره و منتظر اتصال هسته ایتر باشه»), and a user cancel aborts
+    // the wait right away (#3).
+    final ready = await _waitForListenerFollowingCore(
+      gen,
+      _activePort,
+      timeout:
+          _remainingUntil(windowEnd) ??
+          (lantern ? _lanternListenerBudget : _listenerBudget),
+    );
+    // v4.26 — a stale walk (cancelled or superseded by a newer connect)
+    // stays SILENT from here on: the cancel owns the terminal state, and a
+    // newer walk owns every success/failure of the CURRENT engines. The
+    // zombie used to keep polling, "succeed" against the NEXT session's
+    // listener, emit a premature Connected, and on its own timeout run a
+    // _hardCleanup that KILLED the next session's service and job.
+    if (_stale(gen)) return false;
+    if (!ready) {
+      await _hardCleanup();
+      if (_coreFailureDuringStart != null) {
+        fail('coreExited', _coreFailureDuringStart!);
+      } else {
+        fail(
+          'engineStartTimeout',
+          'the core did not serve 127.0.0.1:$_activePort within '
+          '$_listenerBudget'
+          '${_probeLastErrorKind == null ? '' : ' — last attempt: $_probeLastErrorKind'}',
+        );
+      }
+      return false;
+    }
+    _coreFailureDuringStart = null;
+
+    // --- 4. End-to-end probe with RETRIES — the ONLY path to Connected
+    // (§6.6). v4.20: a single 20 s attempt failed every mode whose inner
+    // protocol legitimately bootstraps slower than that (Psiphon up to 180 s,
+    // Tor 75 s direct + up to 360 s over bridges) because aether binds the
+    // listeners BEFORE the data path exists. The loop retries the probe
+    // within the mode's own budget while still FOLLOWING the core — a core
+    // that dies fails the walk immediately with its own error.
+    final probe = await _probeUntilReadyFollowingCore(
+      gen,
+      _activePort,
+      budget: _remainingUntil(windowEnd) ??
+          readyBudget(modeId,
+              core: config.coreSettings, scanSpeed: config.scanSpeed),
+      deadline: windowEnd,
+    );
+    if (_stale(gen)) return false; // cancelled during the probe (#3)
+    if (probe == null) {
+      await _hardCleanup();
+      if (_coreFailureDuringStart != null) {
+        fail('coreExited', _coreFailureDuringStart!);
+      } else {
+        fail(
+          'endToEndProbeFailed',
+          'the ${mode.label} data path did not answer through '
+          '127.0.0.1:$_activePort within '
+          '${readyBudget(modeId, scanSpeed: config.scanSpeed).inSeconds} s '
+          '(the chained protocol can legitimately take tens of seconds to '
+          'bootstrap)'
+          '${_probeLastErrorKind == null ? '' : ' — last attempt: $_probeLastErrorKind'}',
+        );
+      }
+      return false;
+    }
+    // v4.20 — the probe only ever tests the LOCAL SOCKS listener; a tunnel
+    // leg that died between 'up' and here must never be papered over with
+    // a fake Connected.
+    if (tunnel && !_tunnelAlive) {
+      await _hardCleanup();
+      fail(
+        'tunnelDiedDuringWalk',
+        _tunnelDownReason ?? 'the VPN service went down mid-connection',
+      );
+      return false;
+    }
+
+    // v4.37 — requirement D («فقط پس از عبور موفق ترافیک واقعی از مسیر
+    // مورد انتظار، وضعیت Connected اعلام شود»): on the Linux desktop the
+    // tunnel is helper-backed, and the helper can prove the DATA PATH
+    // itself — it runs as uid 0, which the uid-exclusion rule does NOT
+    // cover, so its probe genuinely traverses TUN → zeptun → SOCKS5 → the
+    // aether core → the internet. A tunnel whose rules are wrong, whose
+    // zeptun relay is dead or whose DNS delegation broke fails HERE,
+    // honestly, instead of showing «Connected» over a black hole (the
+    // owner's «با اینکه متصله ولی دیتا رد و بدل نمیکنه»).
+    // The SMART tour's measurement walks are exempt (they tear down after
+    // their probe; the WINNER's own full walk runs this gate — and the
+    // candidate window must not absorb a data-path round trip).
+    if (tunnel && !smartMeasure && _isLinuxDesktopEngine) {
+      try {
+        final verdict = await _channel
+            .invokeMethod<Map<Object?, Object?>>('verifyTunnelPath')
+            .timeout(const Duration(seconds: 45));
+        final attempted = verdict?['attempted'] == true;
+        final verified = verdict?['verified'] == true;
+        final detail = (verdict?['detail'] as String?) ?? '';
+        if (!attempted) {
+          // The tunnel came up through the direct (root) path — the local
+          // SOCKS probe remains the gate there (the app's own uid is
+          // excluded from the TUN, an in-process probe could never pass).
+          _debugLog('tunnel path verify skipped: $detail');
+        } else if (!verified) {
+          await _hardCleanup();
+          fail(
+            'tunnelDataPathFailed',
+            'the tunnel was established but real traffic did not pass '
+            'through it — $detail',
+          );
+          return false;
+        } else {
+          _debugLog('tunnel path verified through the TUN ($detail)');
+        }
+      } on MissingPluginException {
+        // An older runner without the method — the walk degrades to the
+        // local-probe gate (never silently: logged for the diagnostics).
+        _debugLog('tunnel path verify unavailable on this runner');
+      } catch (e) {
+        _debugLog('tunnel path verify errored: $e');
+      }
+    }
+    _emit(statsEvent(probe));
+    _emitExitLocation(probe);
+
+    // v4.34 — the SMART tour's measurement attempt stops HERE: the walk
+    // proved the candidate connects inside its window and measured its
+    // ping; the tour tears the session down and moves on. No Connected
+    // emission, no ticker — the user sees ONE Connected (the winner's).
+    if (onProbePing != null) {
+      onProbePing(probe.pingMs);
+    }
+    if (smartMeasure) {
+      return true;
+    }
+    _emitState(VpnState.connected);
+    // IAPE battery audit — the 1 s Lantern liveness poll exists for the
+    // connect walk only (the listener wait follows it); once connected
+    // the steady ticker's own 1L check (every tick) watches the sidecar.
+    // It used to keep firing a platform-channel call EVERY SECOND for the
+    // whole Lantern session.
+    _lanternWatch?.cancel();
+    _lanternWatch = null;
+    _iapeBeginSession(
+      IapeCandidates.ofTile(
+        overlay ?? leg,
+        h2: (coreOverride ?? config.coreSettings).h2Transport,
+      ),
+      auto: autoSession,
+      probePingMs: probe.pingMs,
+    );
+
+    // v4.34 — the session-scoped retry counters start clean.
+    _exitResolveTries = 0;
+    _degradedTicks = 0;
+    _exitPseudoPending = false;
+    _exitResolved = false;
+
+    // v4.31 — a pseudo-country exit (loc=T1 — the Tor network, no flag,
+    // no name; owner round 7 «اسمش رو هم T1 نوشته بود»): resolve the REAL
+    // country from the exit relay's own directory record (Onionoo, by the
+    // exit IP, fetched through the live tunnel) once the session is up.
+    // Unresolved stays honestly unknown — never a fake flag.
+    if (probe.countryIsPseudo && probe.exitIp != null) {
+      unawaited(_resolveExitCountry(gen, _activePort, probe.exitIp!));
+    }
+
+    // v4.28 — harvest the psiphon egress regions the core reported during
+    // the walk (the network's own `AvailableEgressRegions` notice lands in
+    // the captured core log). Fire-and-forget both times: the wheel gets
+    // the fresh set whenever the read completes, walk or no walk.
+    unawaited(_harvestPsiphonEgressRegions());
+
+    // Lantern — read the live server list (the location pickers' only
+    // honest source) and apply the user's Lantern location pick.
+    if (_lanternActive) unawaited(_lanternAfterConnect(gen));
+
+    // --- 5. Steady state: stats + health (§6 health probe ⇒ reconnecting).
+    _startTicker(gen);
+    return true;
+  }
+
+  /// v4.19 (#2) — the core's last words when it died during the listener
+  /// wait ("connection failure comes FROM the core").
+  String? _coreFailureDuringStart;
+
+  /// v4.37 — the classified last error of the end-to-end probe attempts
+  /// (requirement 2.5: the raw `SocketException: Connection reset by peer,
+  /// address = 127.0.0.1` the owner saw must become a DIAGNOSTIC line, not
+  /// a swallowed mystery). Set by the probe loops, read by the walk's
+  /// failure screens.
+  String? _probeLastErrorKind;
+
+  /// The classifier for [TunnelProbe] failures: keeps the OS wording but
+  /// names WHAT it means for the walk — a reset on 127.0.0.1 is the core
+  /// (or a previous session's listener) closing the socket mid-handshake.
+  static String classifyProbeError(Object error) {
+    if (error is SocketException) {
+      final msg = error.osError?.message ?? error.message;
+      if (msg.contains('Connection reset by peer')) {
+        return 'the local connection to the core (127.0.0.1) was RESET '
+            'mid-handshake — the core exited or closed its listener just as '
+            'the probe arrived (the core’s own exit reason, when it has '
+            'one, is quoted separately)';
+      }
+      if (msg.contains('Connection refused')) {
+        return 'the core is not accepting connections on 127.0.0.1 yet '
+            '(connection refused)';
+      }
+      return 'local socket error: $msg';
+    }
+    if (error is TimeoutException) {
+      return 'the core accepted the connection but never answered the '
+          'probe within the attempt timeout';
+    }
+    return error.toString();
+  }
+
+  /// The walk's diagnostics channel (flutter run console + release logs via
+  /// the platform capture when the platform chooses to forward it).
+  void _debugLog(String line) => debugPrint('zedvpn/engine: $line');
+
+  /// v4.21 — the honest reason a done job ended: a NORMAL stop carries
+  /// `result.state` ("closed"/"stopped"), a FAILED core carries
+  /// `result.error` (ffi.rs `error_value` — the JSON object the old code
+  /// misread as "state: null", swallowing the core's own words: owner
+  /// device test «ارورش هم اینه: engineClosed / the core exited on its own
+  /// (state: null)» — the REAL reason was in the very same reply).
+  static String describeJobOutcome(Map<Object?, Object?> body) {
+    final result = body['result'];
+    if (result is Map) {
+      final inner = result['state'];
+      if (inner is String) {
+        return inner == 'stopped'
+            ? 'the core was stopped (state: $inner)'
+            : 'the core exited on its own (state: $inner)';
+      }
+      final error = result['error'];
+      if (error is String && error.isNotEmpty) {
+        return 'the core failed: $error';
+      }
+    }
+    return 'the core exited on its own (state: null)';
+  }
+
+  /// v4.21 — bind-race guard: waits until [port] no longer accepts SOCKS
+  /// connections (the previous job's abort releasing its listener),
+  /// bounded to [_portFreeBudget]. A refusal/error means the port is free.
+  /// v4.26 — generation-aware: a superseded walk stops waiting.
+  Future<void> _waitForPortFree(int gen, int port) async {
+    final deadline = DateTime.now().add(_portFreeBudget);
+    while (DateTime.now().isBefore(deadline)) {
+      if (_stale(gen)) return;
+      try {
+        if (!await TunnelProbe.isListenerReady(port)) return;
+      } catch (_) {
+        return; // refused — already free
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
+  /// v4.21 — per-family location pick (owner device-test round 3:
+  /// «اپ باید انتخاب لوکیشن سایفون و تور رو یادش بمونه» + «برای سایفون
+  /// و تور به انتخاب خودکار هم باید بزاریم»):
+  ///  * psiphon family → the psiphon pick ('auto' = the core's own
+  ///    egress choice — no flag); psiphon-exit modes map to
+  ///    --psiphon-region, psiphonReverse to --exit-loc (warp exit);
+  ///  * tor family → the tor pick for torReverse (--exit-loc — the exit
+  ///    IS a WARP colo); torOnly/torChain get NO pin — the pinned arti
+  ///    has no exit-country control (CLI_REFERENCE: AETHER_TOR_COUNTRY is
+  ///    the BridgeDB request country, not an exit pin). The pick stays a
+  ///    remembered display anchor there;
+  ///  * everything else → the plain wheel pick (null = no pin).
+  String? _resolveCountryPick(ProtocolId modeId, EngineConfigSource config) {
+    switch (modeId) {
+      case ProtocolId.psiphonChain:
+      case ProtocolId.psiphonOnly:
+      case ProtocolId.psiphonReverse:
+        return _nonAuto(config.psiphonLocation);
+      case ProtocolId.torReverse:
+        return _nonAuto(config.torLocation);
+      case ProtocolId.torChain:
+      case ProtocolId.torOnly:
+        return null; // no core pin exists — never a fake flag
+      default:
+        return config.selectedCountryCode;
+    }
+  }
+
+  static String? _nonAuto(String pick) =>
+      pick == LocationWheelPolicy.autoCode ? null : pick;
+
+  /// v4.34 — the time left until the SMART window's deadline (null when
+  /// no window is set, or a floor of 1 s so a nearly-spent window still
+  /// gives the stage one honest poll instead of a zero-duration timeout).
+  Duration? _remainingUntil(DateTime? deadline) {
+    if (deadline == null) return null;
+    final left = deadline.difference(DateTime.now());
+    if (left <= Duration.zero) return const Duration(seconds: 1);
+    return left;
+  }
+
+  /// v4.20 — one core-liveness poll. Returns the core's own error when the
+  /// job has ended (done/failed/poll-threw), null while it runs. Shared by
+  /// the listener wait and the probe-retry loop.
+  String? _pollCoreOnce() {
+    if (_lanternActive && _lanternFailure != null) return _lanternFailure;
+    // Windows «Tor over WARP»: tor.exe is half of the session — its exit
+    // after bootstrap fails the walk / session like a core exit.
+    final torFailure = _torExe?.exitFailure;
+    if (torFailure != null) return torFailure;
+    return _pollAetherJobOnce();
+  }
+
+  /// The aether job's own liveness (the WARP leg under an external tor.exe
+  /// is followed through this alone).
+  String? _pollAetherJobOnce() {
+    final jobId = _jobId;
+    final core = _core;
+    if (core == null || jobId == null) return null;
+    try {
+      final poll = core.jobPoll(jobId);
+      if (poll.body['state'] == 'done') {
+        return poll.error ?? describeJobOutcome(poll.body);
+      }
+      if (!poll.ok) {
+        return poll.error;
+      }
+    } on AetherFfiException catch (e) {
+      return e.message ?? e.code;
+    }
+    return null;
+  }
+
+  /// The listener wait of the v4.19 walk: polls the listener AND the core's
+  /// job liveness. Returns true when the listener is up; when the core
+  /// exits first, records its own error in [_coreFailureDuringStart] and
+  /// returns false. Aborts on cancel (#3) — v4.26: via the generation, so
+  /// the abort is permanent (the old flag reset let the walk resume).
+  Future<bool> _waitForListenerFollowingCore(
+    int gen,
+    int port, {
+    required Duration timeout,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (_stale(gen)) return false;
+      if (await TunnelProbe.isListenerReady(port)) return !_stale(gen);
+      // Core liveness — the core owns the truth about its own failure.
+      final failure = _pollCoreOnce();
+      if (failure != null) {
+        _coreFailureDuringStart = failure;
+        return false;
+      }
+      await Future<void>.delayed(_coreHealthInterval);
+    }
+    return false;
+  }
+
+  /// v4.31 — the shared probe→stats mapping: a GeoIP PSEUDO-country
+  /// (loc=T1 — the Tor network; A1/A2/O1) is stripped to null instead of
+  /// reaching the store, where it would show as the raw name «T1» with no
+  /// flag (owner round 7). The real country for a tor exit is resolved
+  /// afterwards from the exit relay's directory data (Onionoo by IP —
+  /// [_resolveExitCountry]) and lands as [EngineExitCountryResolved].
+  static EngineStatsUpdated statsEvent(
+    TunnelProbeResult result, {
+    int? downBytes,
+    int? upBytes,
+  }) => EngineStatsUpdated(
+    pingMs: result.pingMs,
+    downBytes: downBytes ?? 0,
+    upBytes: upBytes ?? 0,
+    exitCountryCode: result.countryIsPseudo ? null : result.exitCountryCode,
+  );
+
+  /// Home Look 2 map — the exit's data-centre coordinates from the same
+  /// trace: Cloudflare's `colo=` looked up in its public data-centre
+  /// list. Null (no event) when the colo is missing/unknown, or when it
+  /// sits in a DIFFERENT country than the trace's own real `loc=` (the
+  /// map then falls back to the honest country-level view). Never a
+  /// fabricated point.
+  static EngineExitLocationResolved? exitLocationEvent(
+    TunnelProbeResult result,
+  ) {
+    final loc = ExitLocation.fromCloudflareColo(result.colo);
+    if (loc == null) return null;
+    if (!result.countryIsPseudo && loc.countryCode != result.exitCountryCode) {
+      return null;
+    }
+    return EngineExitLocationResolved(loc);
+  }
+
+  void _emitExitLocation(TunnelProbeResult result) {
+    final e = exitLocationEvent(result);
+    if (e != null) _emit(e);
+  }
+
+  /// v4.31 — resolves the REAL country behind a pseudo-country exit: the
+  /// trace only says `T1` (the Tor network), but its `ip=` names the exit
+  /// relay, and Onionoo — the Tor network's own metrics API — answers
+  /// `search=<ip>` with the relay's `country`. The fetch rides the live
+  /// tunnel's own SOCKS listener (a direct fetch is blocked in exactly
+  /// the markets this app serves). Fire-and-forget by design: unresolved
+  /// ⇒ no event, and a walk superseded meanwhile (gen moved) stays silent.
+  Future<void> _resolveExitCountry(int gen, int port, String exitIp) async {
+    final code = await EgressLocations.resolveTorExitCountry(
+      socksPort: port,
+      exitIp: exitIp,
+    );
+    if (code == null || _stale(gen)) return;
+    _exitResolved = true;
+    _exitPseudoPending = false;
+    _emit(EngineExitCountryResolved(code));
+  }
+
+  /// v4.20 — the end-to-end probe RETRY loop (the single-shot probe failed
+  /// every slow-bootstrapping mode: chain listeners are bound before their
+  /// inner protocol exists, so the first SOCKS greeting simply hangs until
+  /// the 20 s probe timeout). Retries within [budget] while following the
+  /// core: a job that dies fails the walk immediately with the core's own
+  /// error; a cancel aborts at the next checkpoint. Returns the successful
+  /// probe's raw result, or null (budget exhausted / core died / cancelled).
+  /// v4.26 — a probe success that belongs to a NEWER session (this walk was
+  /// superseded mid-probe and the new core's listener answered) is NOT this
+  /// walk's success: return null and let the staleness check silence it.
+  Future<TunnelProbeResult?> _probeUntilReadyFollowingCore(
+    int gen,
+    int port, {
+    required Duration budget,
+    DateTime? deadline,
+  }) async {
+    final hardEnd = deadline ?? DateTime.now().add(budget);
+    while (true) {
+      if (_stale(gen)) return null;
+      // v4.34 — the SMART window bounds each ATTEMPT too: a 20 s probe
+      // timeout inside a 3 s remainder would blow the whole window on one
+      // hung connect.
+      final left = hardEnd.difference(DateTime.now());
+      final attemptTimeout = deadline == null || left > _probeTimeout
+          ? _probeTimeout
+          : (left <= Duration.zero
+                ? const Duration(milliseconds: 200)
+                : left);
+      try {
+        final result = await TunnelProbe().trace(
+          port: port,
+          timeout: attemptTimeout,
+        );
+        if (_stale(gen)) return null;
+        return result;
+      } catch (e) {
+        // v4.37 — keep the classified error for the failure screen: a
+        // reset/refused on 127.0.0.1 names itself instead of surfacing as
+        // an anonymous timeout after the budget runs out (the owner's
+        // SocketException report).
+        _probeLastErrorKind = classifyProbeError(e);
+        // Probe failed — the core may have died; it owns the failure truth.
+        final failure = _pollCoreOnce();
+        if (failure != null) {
+          _coreFailureDuringStart = failure;
+          return null;
+        }
+        if (DateTime.now().isBefore(hardEnd)) {
+          await Future<void>.delayed(_probeRetryInterval);
+          continue;
+        }
+        return null; // budget exhausted — honest timeout, not a fake exit
+      }
+    }
+  }
+
+  @override
+  Future<void> disconnect() async {
+    if (_disconnecting) return;
+    _disconnecting = true;
+    // v4.26 — the generation bump comes FIRST: every in-flight walk (and
+    // the resume) is stale from this line on, permanently. The cancel owns
+    // the terminal state; nothing the aborted walk does afterwards can
+    // start/stop engines or emit progress. The old flag-based design reset
+    // `_disconnecting` when THIS method finished — right when the walk's
+    // next poll was due — so a cancelled walk RESUMED and kept running.
+    ++_walkGeneration;
+    _connecting = false; // no live walk remains after a cancel
+    unawaited(_iapeEndSession(unexpected: false));
+    // Release anyone still waiting on connect-phase events.
+    if (_tunnelUp != null && !_tunnelUp!.isCompleted) {
+      _tunnelUp!.complete(false);
+    }
+    if (_permissionAnswer != null && !_permissionAnswer!.isCompleted) {
+      _permissionAnswer!.complete(false);
+    }
+    await _hardCleanup();
+    if (!_controller.isClosed) {
+      _emitState(VpnState.disconnected);
+    }
+    _disconnecting = false;
+  }
+
+  // ---- helpers -------------------------------------------------------------
+
+  /// r33 (owner, item 5) — PROXY mode: the local address the session
+  /// serves (127.0.0.1:[_activePort] — 1819 for the plain WARP modes, 1820
+  /// for Tor over WARP, 1821 psiphon, …), reported as soon as it is fixed
+  /// so the home screen can show and copy it while connecting/connected.
+  void _emitProxyEndpoint(ProtocolId modeId, bool tcpOnly) {
+    _emit(EngineEndpointChanged(ProxyEndpoint(
+      modeId: modeId,
+      host: '127.0.0.1',
+      port: _activePort,
+      supportsUdp: !tcpOnly,
+      isReady: false,
+    )));
+  }
+
+  void _emit(EngineEvent event) {
+    if (!_controller.isClosed) _controller.add(event);
+  }
+
+  void _emitState(VpnState state) =>
+      _emit(EngineStateChanged(state));
+
+  void _emitFail(String code, String? message) {
+    _lastFailCode = code;
+    // SNI Scanner 2.1: a failed walk with no core job left gives the
+    // environment gate back.
+    _releaseEnvLeaseIfIdle();
+    // v1.0.1 — a failed walk leaves the home widget's amber phase stuck;
+    // every failure road runs through here, so the card goes back to the
+    // idle truth (the services push their own steady states on top).
+    unawaited(pushWidgetState('idle'));
+    // v4.28 — even a failed psiphon walk may have already received the
+    // network's egress-region notice (it fires before establishment); a
+    // failed connect must not lose the freshest real list we have.
+    unawaited(_harvestPsiphonEgressRegions());
+    _emit(EngineStateChanged(VpnState.failed, errorCode: code, message: message));
+  }
+
+  /// v4.28 — reads the captured core log and extracts the LAST
+  /// `[*] psiphon can leave from: …` line (the pinned core's rendering of
+  /// the Psiphon network's `AvailableEgressRegions` notice — one per
+  /// session, psiphon.rs note()). Found ⇒ emit [EngineEgressRegions] +
+  /// cache it. Never throws: a missing bridge/parse miss is a no-op (the
+  /// wheel keeps the seed / the last cached set).
+  Future<void> _harvestPsiphonEgressRegions() async {
+    if (_egressHarvestBusy) return; // one read in flight is enough
+    _egressHarvestBusy = true;
+    try {
+      final snapshot = await _coreLog.read(tailBytes: 96 * 1024);
+      final regions = EgressLocations.parsePsiphonEgressRegions(
+        snapshot.text,
+      );
+      if (regions == null || regions.isEmpty) return;
+      await EgressLocations.savePsiphonEgress(regions);
+      _emit(EngineEgressRegions(regions));
+    } catch (_) {
+      // no platform bridge (tests) / read failure — nothing to harvest
+    } finally {
+      _egressHarvestBusy = false;
+    }
+  }
+
+  /// Guards [_harvestPsiphonEgressRegions] against overlapping reads
+  /// (connected-emission + a failed-walk emission can race).
+  bool _egressHarvestBusy = false;
+
+  /// v4.28 — the captured-core-log reader the egress harvest tails.
+  final CoreLogReader _coreLog = CoreLogReader();
+
+  Future<_PlatformPaths> _paths() async {
+    final raw = await _channel.invokeMethod<Map<Object?, Object?>>('paths');
+    if (raw == null) {
+      throw const AetherFfiException('pathsMissing', 'paths returned null');
+    }
+    return _PlatformPaths(
+      filesDir: raw['filesDir'] as String? ?? '',
+      nativeLibraryDir: raw['nativeLibraryDir'] as String? ?? '',
+      lyrebirdPath: raw['lyrebirdPath'] as String?,
+      psiphonPath: raw['psiphonPath'] as String?,
+      torPath: raw['torPath'] as String?,
+    );
+  }
+
+  /// Asks the platform whether the VPN consent is needed; when it is, waits
+  /// for the user's answer (surfaced as `waitingForPermissions` first).
+  /// v4.26 — generation-aware: a cancel during the dialog aborts the wait,
+  /// and a walk that was superseded reports nothing.
+  Future<bool> _ensureVpnPermission(int gen) async {
+    // 2.5.0 permission fix — the answer slot is armed BEFORE the platform
+    // call. The older Android bridge held the `prepareVpn` reply until the
+    // consent dialog closed and emitted the `permission` event FIRST, so
+    // the event landed while no completer existed and the walk then waited
+    // on a fresh one that nothing would ever complete (the UI stuck on
+    // «waiting for permission» until the 180 s budget ran out). An early
+    // answer now completes this slot and is consumed below.
+    final permissionAnswer = Completer<bool>();
+    _permissionAnswer = permissionAnswer;
+    final Map<Object?, Object?> answer;
+    try {
+      answer =
+          await _channel.invokeMethod<Map<Object?, Object?>>('prepareVpn') ??
+          const {};
+    } on MissingPluginException {
+      if (identical(_permissionAnswer, permissionAnswer)) {
+        _permissionAnswer = null;
+      }
+      if (!_stale(gen)) {
+        _emitFail(
+          'platformBridgeMissing',
+          'the zedvpn/engine platform channel is not available in this build',
+        );
+      }
+      return false;
+    }
+    if (_stale(gen) || answer['needsPermission'] != true) {
+      if (identical(_permissionAnswer, permissionAnswer)) {
+        _permissionAnswer = null;
+      }
+      return !_stale(gen) && answer['needsPermission'] != true;
+    }
+
+    // A bridge that resolves the reply with the user's answer itself.
+    final inline = answer['granted'];
+    if (inline is bool && !permissionAnswer.isCompleted) {
+      permissionAnswer.complete(inline);
+    }
+
+    if (!permissionAnswer.isCompleted) {
+      _emitState(VpnState.waitingForPermissions);
+    }
+    final granted = await permissionAnswer.future.timeout(
+      _permissionBudget,
+      onTimeout: () => false,
+    );
+    if (identical(_permissionAnswer, permissionAnswer)) {
+      _permissionAnswer = null;
+    }
+    return granted && !_stale(gen);
+  }
+
+  /// r33 — while the desktop window is in the background the end-to-end
+  /// trace runs every Nth tick (5 s × 3 = 15 s in production).
+  static const int _backgroundTraceEvery = 3;
+
+  /// 2.5.0 battery round — the MOBILE background cadence: while the app is
+  /// in the background (screen off, another app in front) the end-to-end
+  /// trace — a TLS request through the tunnel every 5 s, all day long —
+  /// runs every 6th tick (30 s). The core liveness poll and the loopback
+  /// listener check still run every tick.
+  static const int _mobileBackgroundTraceEvery = 6;
+  DateTime? _lastTraceAt;
+  int _lastTraceEvery = 1;
+
+  /// IAPE battery audit — the backgrounded-phone loopback check cadence.
+  static const int _mobileBackgroundLocalEvery = 3;
+  int _backgroundLocalTick = 0;
+
+  /// Whether this tick runs the full end-to-end trace (always in the
+  /// foreground; every [_backgroundTraceEvery] ticks on a desktop whose
+  /// window is hidden or unfocused, every [_mobileBackgroundTraceEvery]
+  /// ticks on a phone whose UI is in the background).
+  bool _traceDue() {
+    final desktop = AppActivity.isDesktop;
+    final background = desktop
+        ? !AppActivity.foreground.value
+        : !AppActivity.mobileVisible.value;
+    final every = desktop ? _backgroundTraceEvery : _mobileBackgroundTraceEvery;
+    final last = _lastTraceAt;
+    final due = !background ||
+        last == null ||
+        DateTime.now().difference(last) >=
+            _statsInterval * every - const Duration(milliseconds: 250);
+    if (due) {
+      _lastTraceEvery = background && last != null ? every : 1;
+    }
+    return due;
+  }
+
+  void _startTicker(int gen) {
+    _ticker?.cancel();
+    _tickerGeneration = gen;
+    _tickCount = 0;
+    _lastTraceAt = null;
+    _ticker = Timer.periodic(_statsInterval, (_) => _tick());
+  }
+
+  /// UI polish 12-11 — [EnginePingProbe]: ONE end-to-end round trip
+  /// through the live tunnel (the same Cloudflare trace the health probe
+  /// uses), on demand only. Null when no session is up or the trace
+  /// fails — the UI keeps its honest state, never a guessed value.
+  @override
+  Future<int?> measurePing() async {
+    final gen = _tickerGeneration;
+    if (gen == null || _stale(gen) || _disconnecting || _connecting) {
+      return null;
+    }
+    try {
+      final result = await TunnelProbe().trace(
+        port: _activePort,
+        timeout: _pingProbeTimeout,
+      );
+      if (_stale(gen)) return null;
+      return result.pingMs >= 0 ? result.pingMs : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _tick() async {
+    // v4.26 — the tick belongs to its walk's generation (a cancelled or
+    // superseded session's ticker dies with it) and never re-enters (a
+    // 20 s probe inside a 5 s interval used to stack up to four
+    // concurrent probes on one core).
+    final gen = _tickerGeneration;
+    if (gen == null || _stale(gen) || _disconnecting || _ticking) return;
+    _ticking = true;
+    try {
+      await _tickInner();
+    } finally {
+      _ticking = false;
+    }
+  }
+
+  Future<void> _tickInner() async {
+    final core = _core;
+    final jobId = _jobId;
+
+    // 1. Core liveness (when a job id is known — spawned this lifetime OR
+    //    adopted from the process-durable store after an isolate restart,
+    //    v4.26: a resumed session now watches its core too).
+    if (core != null && jobId != null) {
+      try {
+        final poll = core.jobPoll(jobId);
+        final state = poll.body['state'];
+        if (state == 'done') {
+          final result = poll.body['result'];
+          final inner = result is Map ? result['state'] : null;
+          final normal = inner is String;
+          await _onEngineDied(
+            normal && inner == 'stopped' ? 'engineStopped' : 'engineClosed',
+            normal
+                ? 'the core exited on its own (state: $inner)'
+                : describeJobOutcome(poll.body),
+          );
+          return;
+        }
+        if (!poll.ok) {
+          await _onEngineDied('engineFailed', poll.error);
+          return;
+        }
+      } on AetherFfiException {
+        await _onEngineDied('enginePollFailed', 'job poll threw');
+        return;
+      }
+    }
+
+    // 1T. Windows «Tor over WARP» — tor.exe liveness.
+    final torFailure = _torExe?.exitFailure;
+    if (torFailure != null) {
+      await _onEngineDied('engineClosed', torFailure);
+      return;
+    }
+
+    // 1L. Lantern sidecar liveness (no Aether job in a Lantern session).
+    if (_lanternActive) {
+      final failure = _lanternFailure ?? await _lanternExitReason();
+      if (failure != null) {
+        await _onEngineDied('engineClosed', failure);
+        return;
+      }
+    }
+
+    // r33 — the background cadence (desktop only, see AppActivity): while
+    // the window is hidden/unfocused nobody reads the ping/byte stats, so
+    // the end-to-end trace (a TLS request through the tunnel — and through
+    // a Tor circuit in the Tor modes) runs every [_backgroundTraceEvery]
+    // ticks instead of every tick. The core/tor.exe/Lantern liveness above
+    // still runs every tick, and a cheap loopback connect keeps the
+    // refused-listener rule on its original 2-tick clock.
+    if (!_traceDue()) {
+      // IAPE battery audit — on a phone whose UI is backgrounded the
+      // loopback listener check (a TCP connect every 5 s, all day) runs
+      // every 3rd tick; the core-liveness poll above still runs every
+      // tick, and a refused listener is still caught (2 strikes ≈ 30 s).
+      if (!AppActivity.isDesktop &&
+          !AppActivity.mobileVisible.value &&
+          _probeStrikes == 0 &&
+          (_backgroundLocalTick++ % _mobileBackgroundLocalEvery) != 0) {
+        return;
+      }
+      var alive = false;
+      try {
+        alive = await TunnelProbe.isListenerReady(_activePort);
+      } catch (_) {
+        alive = false;
+      }
+      if (!alive) {
+        _probeStrikes++;
+        _degradedTicks = 0;
+        if (_probeStrikes >= 2) {
+          _probeStrikes = 0;
+          _onHealthFailed();
+        }
+      } else {
+        _probeStrikes = 0;
+      }
+      return;
+    }
+    final traceWeight = _lastTraceEvery;
+    _lastTraceAt = DateTime.now();
+
+    // 2. Real stats: zeptun counters (tunnel mode) + a fresh end-to-end
+    //    probe for ping/exit-country.
+    int? rxBytes;
+    int? txBytes;
+    if (_activeMode == ConnectionMode.tunnel) {
+      try {
+        final counters =
+            await _channel.invokeMethod<Map<Object?, Object?>>(
+              'zeptunCounters',
+            ) ??
+            const {};
+        rxBytes = (counters['rxBytes'] as num?)?.toInt();
+        txBytes = (counters['txBytes'] as num?)?.toInt();
+      } on PlatformException {
+        // The service may be mid-stop; stats are best-effort, the health
+        // probe below is the authority.
+      }
+    }
+    final downBytes = (txBytes ?? 0) < 0 ? 0 : txBytes ?? 0;
+    final upBytes = (rxBytes ?? 0) < 0 ? 0 : rxBytes ?? 0;
+    // IAPE — passive throughput: the real traffic's own counters (no
+    // test traffic, no extra channel call — the tick already read them).
+    if (rxBytes != null || txBytes != null) {
+      _iapeSession?.onCounters(downBytes, upBytes);
+    }
+    // A session that is already DEGRADED (a failed trace, a refused
+    // listener) traces on EVERY tick again until it recovers — the v4.34
+    // graded-health budgets run exactly as before; only a healthy steady
+    // state is thinned.
+    final traceTick = _tickCount % _traceEveryTicks == 0 ||
+        _degradedTicks > 0 ||
+        _probeStrikes > 0 ||
+        (_exitPseudoPending &&
+            !_exitResolved &&
+            _exitResolveTries < _exitResolveMaxTries);
+    _tickCount++;
+    if (!traceTick) {
+      // A LOCAL tick: counters + listener liveness, no tunnel bytes.
+      var listenerAlive = false;
+      try {
+        listenerAlive = await TunnelProbe.isListenerReady(_activePort);
+      } catch (_) {
+        listenerAlive = false;
+      }
+      if (listenerAlive) {
+        _probeStrikes = 0;
+        _emit(EngineStatsUpdated(downBytes: downBytes, upBytes: upBytes));
+      } else {
+        _probeStrikes++;
+        _degradedTicks = 0;
+        if (_probeStrikes >= 2) {
+          _probeStrikes = 0;
+          _onHealthFailed();
+        }
+      }
+      return;
+    }
+    try {
+      final result = await TunnelProbe().trace(
+        port: _activePort,
+        timeout: _probeTimeout,
+      );
+      _probeStrikes = 0;
+      _degradedTicks = 0;
+      _iapeSession?.onPing(result.pingMs);
+      _exitPseudoPending = result.countryIsPseudo && !_exitResolved;
+      // v4.31 — the tick strips pseudo-countries (loc=T1) to null so it
+      // can never overwrite the resolved real exit with the raw «T1».
+      _emit(
+        statsEvent(
+          result,
+          downBytes: downBytes, // TUN tx = into the device = download
+          upBytes: upBytes, // TUN rx = upload
+        ),
+      );
+      _emitExitLocation(result);
+      // v4.34 — the walk-time Tor exit-country fetch races the circuit
+      // build and often loses («تور مکان اتصال رو … انتخاب خودکار نشون
+      // میده در صورتی که لوکیشن هلند هست»): every pseudo-country report
+      // is one more retry, spread a tick apart, until the real country
+      // lands (EngineExitCountryResolved) or the budget runs out.
+      if (result.countryIsPseudo &&
+          result.exitIp != null &&
+          _exitResolveTries < _exitResolveMaxTries) {
+        _exitResolveTries++;
+        unawaited(
+          _resolveExitCountry(_tickerGeneration!, _activePort, result.exitIp!),
+        );
+      }
+    } catch (_) {
+      // v4.34 — GRADED health (owner round 10: «روی حالت تور اپ میره روی
+      // اتصال مجدد ولی اتصال برقراره و دیتا داره جا به جا میشه»): a tor
+      // circuit can simply be slower than the 20 s trace while REAL
+      // traffic flows, so a trace failure alone must not flip the app to
+      // «در حال اتصال مجدد»:
+      //  * the SOCKS listener REFUSES → the tunnel is truly down — the
+      //    old 2-strike rule (fast, decisive);
+      //  * the listener still ANSWERS → DEGRADED, not dead: the strike
+      //    counters reset (no reconnecting flap) and a separate
+      //    minute-long continuous-degradation budget decides instead.
+      var listenerAlive = false;
+      try {
+        listenerAlive = await TunnelProbe.isListenerReady(_activePort);
+      } catch (_) {
+        listenerAlive = false;
+      }
+      if (!listenerAlive) {
+        _probeStrikes++;
+        _degradedTicks = 0;
+        if (_probeStrikes >= 2) {
+          _probeStrikes = 0;
+          _onHealthFailed();
+        }
+      } else {
+        _probeStrikes = 0;
+        // r33 — a background trace stands for the ticks it skipped, so the
+        // degraded budget keeps its ~60 s meaning at the slower cadence.
+        _degradedTicks += traceWeight;
+        if (_degradedTicks >= _degradedTicksBudget) {
+          _degradedTicks = 0;
+          _onHealthFailed();
+        }
+      }
+    }
+  }
+
+  /// The core died while we believed we were connected: stop faking, tear
+  /// everything down, report failed (any → failed is legal, §8).
+  Future<void> _onEngineDied(String code, String? message) async {
+    // v4.26 — a disconnect already in flight owns the terminal state (and
+    // its own cleanup); a concurrent death probe must not flip the UI to
+    // `failed` right after the user asked to disconnect.
+    if (_disconnecting) return;
+    // IAPE — a live session whose core died gets the failover policy (no
+    // transient grace: the core is gone) before it fails honestly.
+    final session = _iapeSession;
+    if (session != null && session.auto && !session.recovering) {
+      session
+        ..drops += 1
+        ..recovering = true
+        ..dropAt = DateTime.now();
+      _ticker?.cancel();
+      _ticker = null;
+      _tickerGeneration = null;
+      _emit(const EngineHealthProbeFailed());
+      if (await _iapeFailover(session, coreDied: true)) return;
+    } else if (session != null) {
+      session.drops += 1; // learned; the honest failure below stands
+    }
+    _ticker?.cancel();
+    _ticker = null;
+    _tickerGeneration = null;
+    _jobId = null;
+    await _clearCoreJob();
+    if (_activeMode == ConnectionMode.tunnel) {
+      _tornDownTunnelSession = _tunnelSession;
+      try {
+        await _channel.invokeMethod<void>('stopVpn');
+      } on PlatformException {
+        // already down — nothing else to do
+      }
+    } else {
+      // v4.19 (#7): release the proxy hold too — a dead core must not keep
+      // the process pinned.
+      try {
+        await _channel.invokeMethod<void>('stopCoreHold');
+      } on PlatformException {
+        // already down
+      }
+    }
+    _emitFail(code, message);
+  }
+
+  /// Full teardown: zeptun (via the service) + the core-hold service (proxy)
+  /// + aether job. Safe to call in any state, twice, or when nothing is
+  /// running. v4.21: the cancel grace grew from 1 s to [_cancelGrace] — the
+  /// registry entry is only freed after the job actually reached `done`
+  /// (or the grace ran out), so a slow abort can no longer leak a live job
+  /// with bound listeners into the "disconnected" state.
+  Future<void> _hardCleanup() async {
+    // Windows «Tor over WARP» — tor.exe goes down first (it rides the WARP
+    // leg the job cancel below tears down).
+    final tor = _torExe;
+    _torExe = null;
+    if (tor != null) {
+      await tor.stop();
+      _coreLogLine('[tor.exe] stopped');
+    }
+    // r31 — the Windows bypass relay dies with the session it served.
+    if (_bypassRelayActive) {
+      _bypassRelayActive = false;
+      try {
+        await _channel.invokeMethod<void>('stopBypassRelay');
+      } on PlatformException {
+        // already stopped
+      } on MissingPluginException {
+        // no platform (tests)
+      }
+    }
+    _ticker?.cancel();
+    _ticker = null;
+    _tickerGeneration = null;
+    if (_tunnelUp != null && !_tunnelUp!.isCompleted) {
+      _tunnelUp!.complete(false);
+    }
+    _tunnelUp = null;
+    if (_permissionAnswer != null && !_permissionAnswer!.isCompleted) {
+      _permissionAnswer!.complete(false);
+    }
+    _permissionAnswer = null;
+    if (_activeMode == ConnectionMode.tunnel) {
+      // v4.26 — mark the session WE are stopping: the service's
+      // asynchronous onDestroy emits `down: destroy` whenever the system
+      // processes the stop, and that late event must never surface as a
+      // failure after a clean disconnect.
+      _tornDownTunnelSession = _tunnelSession;
+      try {
+        await _channel.invokeMethod<void>('stopVpn');
+      } on PlatformException {
+        // already stopped
+      } on MissingPluginException {
+        // no platform (tests) — nothing to stop
+      }
+    } else {
+      // v4.19 (#7): proxy mode — release the process hold so an idle app
+      // costs nothing in the background.
+      try {
+        await _channel.invokeMethod<void>('stopCoreHold');
+      } on PlatformException {
+        // already stopped
+      } on MissingPluginException {
+        // no platform (tests)
+      }
+    }
+    final jobId = _jobId;
+    final core = _core;
+    _jobId = null;
+    if (jobId != null && core != null) {
+      try {
+        core.jobCancel(jobId);
+        // Cooperative cancel: give the runtime the grace to run the abort
+        // cascade (TaskGuard drops → chain children killed → listeners
+        // released), then free the registry entry either way (free cancels
+        // again by contract).
+        final deadline = DateTime.now().add(_cancelGrace);
+        while (DateTime.now().isBefore(deadline)) {
+          final poll = core.jobPoll(jobId);
+          if (poll.body['state'] == 'done') break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        core.jobFree(jobId);
+      } on AetherFfiException {
+        // job already gone
+      }
+    }
+    // SNI Scanner 2.1: the job is cancelled/freed (or there was none), so
+    // its environment reads are over; give the gate back.
+    _releaseEnvLeaseIfIdle();
+    // v4.26 — the durable job id dies with the session (a later isolate
+    // must not adopt a cancelled core).
+    await _clearCoreJob();
+    // Lantern: the sidecar is a separate process — stop it on every
+    // cleanup road (idempotent on the platform side).
+    await _stopLantern();
+    // r32 (item 15) — Windows: a child core (psiphon.exe / lyrebird.exe)
+    // that outlived the cancel grace keeps its ports and data dir locked;
+    // reap it so the NEXT connect — any protocol — starts clean.
+    if (_windowsRouting) {
+      try {
+        await _channel.invokeMethod<Object?>('reapChildCores');
+      } on PlatformException {
+        // best effort
+      } on MissingPluginException {
+        // no platform (tests)
+      }
+    }
+  }
+
+  /// r32 — the Windows-only native extras (routing text, child reaper).
+  /// Test seam: [debugWindowsRouting] forces the answer.
+  @visibleForTesting
+  static bool? debugWindowsRouting;
+  static bool get _windowsRouting => debugWindowsRouting ?? Platform.isWindows;
+
+  /// r32 (item 13) — the routing area as ONE routes text: the selected
+  /// country profile ([direct]/[block] verbatim) plus the user's own
+  /// expert [direct] list — the same two inputs the core combines.
+  static Future<String> composeDirectRoutes(
+    EngineConfigSource config, {
+    Future<String> Function(String asset)? loadAsset,
+  }) async {
+    final region = config.routingRegion;
+    final asset = region == null ? null : countryRouteAssets[region];
+    String? profile;
+    if (asset != null) {
+      try {
+        profile = await (loadAsset ?? rootBundle.loadString)(asset);
+      } catch (_) {
+        profile = null;
+      }
+    }
+    return composeLanternRoutes(
+          countryProfile: profile,
+          routeDirect: config.coreSettings.routeDirect,
+        ) ??
+        '';
+  }
+
+  /// r32 (item 13) — a routing change while a Windows tunnel is up: the
+  /// front's [direct] rules (round 32 routing: the front dials those
+  /// targets over the physical uplink) follow at once; the TUN excludes
+  /// follow at the next connect, the Android semantics.
+  Future<void> applyDirectRoutesLive() async {
+    final config = _config;
+    if (!_windowsRouting || config == null) return;
+    if (_activeMode != ConnectionMode.tunnel) return;
+    try {
+      await _channel.invokeMethod<void>('setDirectRoutes', {
+        'directRoutes': await composeDirectRoutes(config),
+      });
+    } on PlatformException {
+      // the proxy companion is best effort
+    } on MissingPluginException {
+      // no platform (tests)
+    }
+  }
+
+  // ---- Lantern sidecar (feature/lantern-core) ------------------------------
+
+  /// True while THIS session runs the Lantern sidecar (set by
+  /// [_startLantern], or adopted on resync from `lanternStatus`).
+  bool _lanternActive = false;
+
+  /// The sidecar's exit status once it died on its own (null while alive).
+  String? _lanternFailure;
+  Timer? _lanternWatch;
+
+  /// Starts the sidecar through the platform channel. Returns null on
+  /// success, or the reason it could not be started.
+  /// Family Shield 2.1 — asks the platform to arm the loopback gate for the
+  /// session about to start (tunnel mode + shield enabled) or to disarm it.
+  /// Returns the secret file the core flag points at (null = no gate) and
+  /// sets the credentials the app's own SOCKS probes use. A platform that
+  /// does not know the call (tests, desktop) means no gate.
+  // ------------------------------------------- Windows «Tor over WARP» ----
+
+  /// The live tor.exe supervisor of this session (Windows torChain only).
+  TorExeRunner? _torExe;
+
+  /// Test seam: how tor.exe is started (null = Process.start).
+  @visibleForTesting
+  static TorProcessStarter? debugTorStarter;
+
+  /// Test seam: the tor.exe inner budget / stall guard (null = 200 s / 75 s).
+  @visibleForTesting
+  static Duration? debugTorBudget;
+  @visibleForTesting
+  static Duration? debugTorStall;
+
+  /// One line into the core log the owner reads (Windows: the runner writes
+  /// it to the captured stderr → core-log.txt), plus the structured event.
+  ///
+  /// r33 — on Windows the line goes ONLY through `appendCoreLog` (no
+  /// debugPrint: the runner's stdout is the same capture pipe, so a
+  /// release build could record the line twice). Tor's own output arrives
+  /// here tagged `[tor] …` by [TorExeRunner]; the supervisor's lines are
+  /// `[tor.exe] …`.
+  void _coreLogLine(String line) {
+    final level = TorExe.levelOf(line);
+    _emit(EngineLogLine(level, line));
+    if (!_windowsRouting) {
+      debugPrint('zedvpn/engine: $line');
+      return;
+    }
+    _channel
+        .invokeMethod<void>('appendCoreLog', {'line': line})
+        .catchError((Object _) {});
+  }
+
+  /// Windows «Tor over WARP» (Se7en-Pro ChainedEngine): the outer WARP leg
+  /// must be serving 1819 — listener up, a raw SOCKS5 greeting answered
+  /// `05 00`, and a real egress probe through it — before tor.exe starts
+  /// with `Socks5Proxy 127.0.0.1:1819`; then tor.exe must reach
+  /// «Bootstrapped 100%» inside its own budget (200 s, stall guard 75 s →
+  /// one restart). Returns null when Tor is ready on 1820, else the
+  /// (code, detail) the walk fails with. tor.exe dials loopback only, so no
+  /// TUN loop exists: the WARP leg underneath keeps going to the excluded
+  /// Cloudflare CIDRs exactly as in every plain mode.
+  Future<(String, String)?> _bringUpExternalTor(
+    int gen, {
+    required ProtocolId leg,
+    required EngineConfigSource config,
+    required String filesDir,
+    required String? torPath,
+    DateTime? windowEnd,
+  }) async {
+    final warpPort = TransportModes.wireguard.socksEndpoint.port + portOffset;
+    final torPort = _activePort;
+    _coreLogLine(
+      '[tor.exe] Tor over WARP (Windows): WARP leg first on '
+      '127.0.0.1:$warpPort, then the official tor.exe over it on '
+      '127.0.0.1:$torPort',
+    );
+
+    // 1. the outer listener (following the core: its own failure wins).
+    final listening = await _waitForListenerFollowingCore(
+      gen,
+      warpPort,
+      timeout: _remainingUntil(windowEnd) ?? _listenerBudget,
+    );
+    if (_stale(gen)) return null;
+    if (!listening) {
+      return _coreFailureDuringStart != null
+          ? ('coreExited', _coreFailureDuringStart!)
+          : (
+              'engineStartTimeout',
+              'the WARP leg did not serve 127.0.0.1:$warpPort within '
+                  '$_listenerBudget',
+            );
+    }
+
+    // 2. the SOCKS5 greeting gate, polled every 500 ms within the outer
+    // budget (the WARP leg's own scan-aware ready budget).
+    final outerBudget = _remainingUntil(windowEnd) ??
+        readyBudget(leg, scanSpeed: config.scanSpeed);
+    final outerEnd = DateTime.now().add(outerBudget);
+    var greeted = false;
+    while (DateTime.now().isBefore(outerEnd)) {
+      if (_stale(gen)) return null;
+      if (await TorExe.socks5GreetingOk(warpPort)) {
+        greeted = true;
+        break;
+      }
+      final failure = _pollAetherJobOnce();
+      if (failure != null) return ('coreExited', failure);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    if (_stale(gen)) return null;
+    if (!greeted) {
+      return (
+        'endToEndProbeFailed',
+        'the WARP leg on 127.0.0.1:$warpPort never answered a SOCKS5 '
+            'greeting within ${outerBudget.inSeconds} s',
+      );
+    }
+
+    // 3. a real egress check through the WARP leg (cloudflare trace).
+    final left = outerEnd.difference(DateTime.now());
+    final warp = await _probeUntilReadyFollowingCore(
+      gen,
+      warpPort,
+      budget: left > const Duration(seconds: 1)
+          ? left
+          : const Duration(seconds: 1),
+      deadline: windowEnd,
+    );
+    if (_stale(gen)) return null;
+    if (warp == null) {
+      return _coreFailureDuringStart != null
+          ? ('coreExited', _coreFailureDuringStart!)
+          : (
+              'endToEndProbeFailed',
+              'the WARP leg under Tor carried no traffic through '
+                  '127.0.0.1:$warpPort within ${outerBudget.inSeconds} s'
+                  '${_probeLastErrorKind == null ? '' : ' — last attempt: $_probeLastErrorKind'}',
+            );
+    }
+    _coreLogLine(
+      '[tor.exe] WARP leg ready (exit ${warp.exitIp ?? '?'}, '
+      '${warp.pingMs} ms) — starting tor.exe',
+    );
+
+    // 4. tor.exe + its generated torrc.
+    final sep = Platform.pathSeparator;
+    final exe = torPath ??
+        '${File(Platform.resolvedExecutable).parent.path}${sep}tor.exe';
+    if (!File(exe).existsSync()) {
+      return (
+        'torExeMissing',
+        'tor.exe is not installed beside zedvpn.exe ($exe) — reinstall '
+            'Zed VPN',
+      );
+    }
+    final exeDir = File(exe).parent.path;
+    String? dataDir;
+    try {
+      final base = Platform.isWindows ? filesDir.replaceAll('/', sep) : filesDir;
+      final preferred = Directory('$base${sep}aether${sep}tor-exe')
+        ..createSync(recursive: true);
+      dataDir = TorExe.asciiSafePath(preferred.path);
+      if (dataDir == null) {
+        // A non-ASCII profile path without an 8.3 alias: tor.exe's ANSI
+        // file APIs cannot open it — use the machine-wide app data dir
+        // (the app runs elevated, so it is writable).
+        final pd = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
+        final fallback = Directory('$pd${sep}Zed VPN${sep}tor-exe')
+          ..createSync(recursive: true);
+        dataDir = TorExe.asciiSafePath(fallback.path);
+      }
+    } catch (e) {
+      return ('torExeFailed', 'the tor.exe data directory failed: $e');
+    }
+    if (dataDir == null) {
+      return (
+        'torExeFailed',
+        'no ASCII-safe directory for tor.exe data (profile path has no 8.3 '
+            'alias)',
+      );
+    }
+    String? geo(String name) {
+      final f = File('$exeDir${sep}tor$sep$name');
+      return f.existsSync() ? TorExe.asciiSafePath(f.path) : null;
+    }
+
+    final geoip = geo('geoip');
+    final geoip6 = geo('geoip6');
+    final exitPick = TorRc.exitCountryCode(_nonAuto(config.torLocation));
+    if (exitPick != null && geoip == null) {
+      _coreLogLine(
+        '[tor.exe] exit country ${exitPick.toUpperCase()} ignored: the '
+        'GeoIP file is missing',
+      );
+    } else if (exitPick != null) {
+      _coreLogLine(
+        '[tor.exe] exit pinned to ${exitPick.toUpperCase()} '
+        '(ExitNodes, StrictNodes 1)',
+      );
+    }
+    if (config.coreSettings.torBridges == TorBridgePolicy.custom) {
+      _coreLogLine(
+        '[tor.exe] custom Tor bridges are ignored in Tor over WARP: tor.exe '
+        'rides the WARP leg directly',
+      );
+    }
+    final creds = TunnelProbe.sessionCredentials;
+    final torrc = TorRc.build(TorExeSettings(
+      socksPort: torPort,
+      upstreamSocksPort: warpPort,
+      dataDir: dataDir,
+      geoipFile: geoip,
+      geoip6File: geoip6,
+      exitCountry: exitPick,
+      upstreamUsername: creds?.username,
+      upstreamPassword: creds?.password,
+      logLevel: TorExe.torrcLogLevel(
+        core: config.coreSettings.logLevel,
+        tor: config.coreSettings.torLog,
+      ),
+    ));
+    final torrcPath = '$dataDir${sep}torrc';
+    final defaultsPath = '$dataDir${sep}torrc-defaults';
+    try {
+      File(torrcPath).writeAsStringSync(torrc, flush: true);
+      File(defaultsPath).writeAsStringSync('', flush: true);
+    } catch (e) {
+      return ('torExeFailed', 'the torrc could not be written: $e');
+    }
+    if (_stale(gen)) return null;
+
+    final runner = _torExe = TorExeRunner(
+      executable: exe,
+      arguments: TorExe.commandArgs(
+        torrcPath: torrcPath,
+        defaultsPath: defaultsPath,
+      ),
+      log: _coreLogLine,
+      starter: debugTorStarter,
+      stallTimeout: debugTorStall ?? const Duration(seconds: 75),
+    );
+    var budget = debugTorBudget ?? TorExeRunner.defaultBudget;
+    final remaining = _remainingUntil(windowEnd);
+    if (remaining != null && remaining < budget) budget = remaining;
+    var listenerMisses = 0;
+    final failure = await runner.run(
+      cancelled: () => _stale(gen),
+      outerFailure: () async {
+        final job = _pollAetherJobOnce();
+        if (job != null) return job;
+        if (await TunnelProbe.isListenerReady(warpPort)) {
+          listenerMisses = 0;
+          return null;
+        }
+        return ++listenerMisses >= 2
+            ? 'the WARP listener 127.0.0.1:$warpPort stopped accepting'
+            : null;
+      },
+      budget: budget,
+    );
+    if (_stale(gen)) return null;
+    if (failure != null) return ('torBootstrapFailed', failure);
+    return null;
+  }
+
+  Future<String?> _armLoopbackGate(bool tunnel) async {
+    TunnelProbe.sessionCredentials = null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'loopbackGate',
+        {'tunnel': tunnel},
+      );
+      if (raw == null) return null;
+      final file = raw['file'];
+      final user = raw['user'];
+      final secret = raw['secret'];
+      if (file is String && user is String && secret is String) {
+        TunnelProbe.sessionCredentials = SocksCredentials(user, secret);
+        return file;
+      }
+      // {'error': …}: the gate could not be armed — the cores start
+      // unguarded and the shield status reports their listeners exposed.
+      debugPrint('loopback gate not armed: ${raw['error']}');
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      debugPrint('loopback gate not armed: ${e.message}');
+      return null;
+    }
+  }
+
+  Future<String?> _startLantern(
+    String filesDir, {
+    String? socksAuthFile,
+  }) async {
+    _lanternFailure = null;
+    // Round 28 — the routing area reaches Lantern: the session's rules file
+    // (country profile + the user's own block/direct lists) rides the start
+    // and the sidecar's routed front enforces it (routefront.go). Best-effort
+    // like the Aether file: a missing profile must never stop a connect.
+    String? routesFile;
+    try {
+      final config = _config;
+      routesFile = await materializeLanternRoutes(
+        filesDir: filesDir,
+        region: config?.routingRegion,
+        routeBlock: config?.coreSettings.routeBlock ?? '',
+        routeDirect: config?.coreSettings.routeDirect ?? '',
+      );
+    } catch (error) {
+      debugPrint('lantern routes skipped: $error');
+    }
+    try {
+      await _channel.invokeMethod<void>('lanternStart', {
+        'routesFile': routesFile ?? '',
+        'port': TransportModes.lantern.socksEndpoint.port,
+        'dataDir': '$filesDir/lantern',
+        'locale': PlatformDispatcher.instance.locale.toLanguageTag(),
+        'connectTimeout': _config?.coreSettings.lanternConnectSecs ?? 180,
+        // v1.0.2 — country-first connect: the sidecar starts ON the pick
+        // (never AUTO first, then a switch). Empty = automatic.
+        'location': _lanternPickArg(),
+        // r32 — the loopback gate's secret FILE when the walk armed one
+        // (Windows reads it here; Android reads LoopbackSession itself and
+        // ignores the key). Empty = no session auth.
+        'socksAuthFile': socksAuthFile ?? '',
+      });
+    } on PlatformException catch (e) {
+      return '${e.code}: ${e.message}';
+    } on MissingPluginException {
+      return 'the zedvpn/engine platform channel has no lanternStart '
+          'in this build';
+    }
+    _lanternActive = true;
+    _watchLantern();
+    return null;
+  }
+
+  /// Polls the sidecar's liveness once a second so the SYNCHRONOUS
+  /// [_pollCoreOnce] (listener wait + probe loop) can follow it.
+  void _watchLantern() {
+    _lanternWatch?.cancel();
+    _lanternWatch = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (!_lanternActive) return;
+      final failure = await _lanternExitReason();
+      if (failure != null) {
+        _lanternFailure = failure;
+        _lanternWatch?.cancel();
+        _lanternWatch = null;
+      }
+    });
+  }
+
+  /// null while the sidecar runs; its exit description once it died.
+  Future<String?> _lanternExitReason() async {
+    try {
+      final st =
+          await _channel.invokeMethod<Map<Object?, Object?>>(
+            'lanternStatus',
+          ) ??
+          const {};
+      if (st['running'] == true) return null;
+      final code = st['exitCode'];
+      final tail = (st['lastLine'] as String?)?.trim() ?? '';
+      return 'the Lantern core exited (code: $code)'
+          '${tail.isEmpty ? '' : ' — $tail'}';
+    } on PlatformException catch (e) {
+      return 'lanternStatus failed: ${e.message}';
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// One request on the sidecar's token-guarded loopback control socket
+  /// (the platform side owns the port + token). Returns the decoded
+  /// response (`ok`, `status`, `error`, `data`), or null when the sidecar
+  /// is not reachable.
+  Future<Map<String, Object?>?> _lanternControl(
+    String method,
+    String path, [
+    Map<String, Object?>? body,
+  ]) async {
+    try {
+      final raw = await _channel.invokeMethod<String>('lanternControl', {
+        'method': method,
+        'path': path,
+        if (body != null) 'body': jsonEncode(body),
+      });
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, Object?> ? decoded : null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// The `/servers` snapshot's server entries (tag, country_code, ping).
+  static List<Map<String, Object?>> _lanternServers(Map<String, Object?>? r) {
+    final data = r?['data'];
+    if (data is! Map) return const [];
+    final servers = data['servers'];
+    if (servers is! List) return const [];
+    return [
+      for (final e in servers)
+        if (e is Map<String, Object?>) e,
+    ];
+  }
+
+  /// The sidecar's `--location` value: the upper-case pick, or '' for AUTO.
+  String _lanternPickArg() {
+    final pick = _config?.lanternLocation ?? LocationWheelPolicy.autoCode;
+    return pick == LocationWheelPolicy.autoCode || pick.length != 2
+        ? ''
+        : pick.toUpperCase();
+  }
+
+  /// v1.0.2 — every country Lantern has announced to this device (the
+  /// sidecar's remembered catalog), plus the live servers' countries.
+  @visibleForTesting
+  static List<String> lanternCountriesOf(Map<String, Object?>? reply) {
+    final out = <String>{};
+    for (final srv in _lanternServers(reply)) {
+      final cc = srv['country_code'];
+      if (cc is String && cc.length == 2) out.add(cc.toLowerCase());
+    }
+    final data = reply?['data'];
+    final locs = data is Map ? data['locations'] : null;
+    if (locs is List) {
+      for (final l in locs) {
+        final cc = l is Map ? l['country_code'] : null;
+        if (cc is String && cc.length == 2) out.add(cc.toLowerCase());
+      }
+    }
+    return out.toList()..sort();
+  }
+
+  /// The country the live Lantern session actually exits through: the
+  /// pinned server's (or the auto-selected one's) country, from /servers.
+  static String? _lanternActiveCountry(Map<String, Object?>? reply) {
+    final data = reply?['data'];
+    if (data is! Map) return null;
+    final selected = data['selected'];
+    final current = data['current'];
+    final tag = selected is String && selected.isNotEmpty
+        ? selected
+        : (current is String ? current : '');
+    if (tag.isEmpty) return null;
+    for (final srv in _lanternServers(reply)) {
+      if (srv['tag'] == tag) {
+        final cc = srv['country_code'];
+        return cc is String && cc.length == 2 ? cc.toLowerCase() : null;
+      }
+    }
+    return null;
+  }
+
+  /// Post-connect: publish Lantern's live country set, then honor the
+  /// user's Lantern location pick (AUTO keeps Radiance's own ranking).
+  Future<void> _lanternAfterConnect(int gen) async {
+    final reply = await _lanternControl('GET', '/servers');
+    if (_stale(gen) || !_lanternActive) return;
+    final countries = lanternCountriesOf(reply);
+    if (countries.isNotEmpty) _emit(EngineLanternServers(countries));
+    final pick = _config?.lanternLocation ?? LocationWheelPolicy.autoCode;
+    final active = _lanternActiveCountry(reply);
+    if (pick != LocationWheelPolicy.autoCode && active != pick) {
+      // The sidecar connected country-first; this only runs when Lantern
+      // had no server there in time (it then asks for one and switches).
+      await _selectLanternLocation(pick);
+    } else if (active != null) {
+      _emit(EngineExitCountryResolved(active));
+    }
+  }
+
+  Future<void> _selectLanternLocation(String code) async {
+    // v1.0.2 — a country-level pick: the sidecar sets Lantern's preferred
+    // location, asks for a server there when the current config has none,
+    // then switches (the sidecar ranks the servers there).
+    final r = await _lanternControl('POST', '/select-country', {
+      'country': code == LocationWheelPolicy.autoCode ? '' : code.toUpperCase(),
+    });
+    final countries = lanternCountriesOf(r);
+    if (countries.isNotEmpty) _emit(EngineLanternServers(countries));
+    if (r?['ok'] != true) {
+      _emit(EngineLogLine(
+        'warn',
+        'Lantern offers no server in "$code" right now — keeping the '
+            'current server (${r?['error'] ?? 'no reply'})',
+      ));
+      return;
+    }
+    final active = _lanternActiveCountry(r);
+    if (active != null) _emit(EngineExitCountryResolved(active));
+  }
+
+  /// v1.1.0 — hybrid routing: replaces the rules of the LIVE routed tunnel
+  /// (HybridRouter.update). Returns the engine's applied status with `ok`
+  /// / `error`; null when no platform answers.
+  Future<Map<String, Object?>?> applyHybridRouting(
+    ProtocolId profile,
+    List<HybridRule> rules,
+  ) async {
+    final policy = HybridRouting.policyJson(profile, rules, portOffset: portOffset);
+    if (policy == null) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'hybridRoutingUpdate',
+        {'policy': policy},
+      );
+      return raw?.map((k, v) => MapEntry(k.toString(), v));
+    } on PlatformException catch (e) {
+      return {'ok': false, 'error': e.code};
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// v1.1.0 — the native engine's applied routing state.
+  Future<Map<String, Object?>?> hybridRoutingStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('hybridRoutingStatus');
+      return raw?.map((k, v) => MapEntry(k.toString(), v));
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// v1.1.0 — an installed app's real launcher icon (PNG bytes).
+  static Future<Uint8List?> appIcon(String packageName) async {
+    try {
+      return await _channel.invokeMethod<Uint8List>('appIcon', {'package': packageName});
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Lantern — re-applies the Lantern location pick to a LIVE Lantern
+  /// session (the sidecar switches servers without a reconnect).
+  Future<void> applyLanternLocation(String code) async {
+    if (!_lanternActive) return;
+    await _selectLanternLocation(code);
+  }
+
+  Future<void> _stopLantern() async {
+    _lanternWatch?.cancel();
+    _lanternWatch = null;
+    final wasActive = _lanternActive;
+    _lanternActive = false;
+    _lanternFailure = null;
+    if (!wasActive && !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('lanternStop');
+    } on PlatformException {
+      // already stopped
+    } on MissingPluginException {
+      // no platform (tests)
+    }
+  }
+
+  // ---- durable job id (v4.26 — isolate-restart hardening) ------------------
+
+  /// Records the live job id on the PROCESS side (the Kotlin companion
+  /// outlives the Dart isolate). Best-effort: an older platform build
+  /// simply keeps none, and this lifetime's in-memory id still works.
+  Future<void> _recordCoreJob() async {
+    final id = _jobId;
+    if (id == null) return;
+    try {
+      await _channel.invokeMethod<void>('setCoreJob', {'job': id});
+    } on PlatformException {
+      // older platform — ignore
+    } on MissingPluginException {
+      // no platform (tests) — ignore
+    }
+  }
+
+  /// Clears the process-side job id (the job is cancelled/dead).
+  Future<void> _clearCoreJob() async {
+    try {
+      await _channel.invokeMethod<void>('clearCoreJob');
+    } on PlatformException {
+      // older platform — ignore
+    } on MissingPluginException {
+      // no platform (tests) — ignore
+    }
+  }
+
+  /// Adopts the process-side job id after an isolate restart. The Rust job
+  /// registry is process-scoped: a core the DEAD isolate spawned is still
+  /// running (listener bound, WARP session up) while the fresh adapter had
+  /// no id — a disconnect then cancelled NOTHING, the orphan kept the SOCKS
+  /// port bound and the NEXT connect died on «address already in use»
+  /// until the app was force-closed (owner round 4: «باید اپ رو کلا بندی
+  /// تا اتصال تونل قطع بشه»). Only called once a LIVE listener proved the
+  /// core really is alive (a restarted process has an empty registry).
+  Future<void> _adoptDurableJob() async {
+    if (_jobId != null) return;
+    try {
+      final reply =
+          await _channel.invokeMethod<Map<Object?, Object?>>('getCoreJob');
+      final id = (reply?['job'] as num?)?.toInt();
+      if (id == null || id <= 0) return;
+      _jobId = id;
+      // The core handle: tests inject a factory; production re-opens the
+      // (process-global) library. A failure here keeps the id adopted —
+      // the next connect's port-free wait still honors the live listener.
+      _core ??= _coreFactory == null ? AetherCore.open() : _coreFactory();
+    } on PlatformException {
+      // older platform — nothing to adopt
+    } on MissingPluginException {
+      // no platform (tests) — nothing to adopt
+    } on AetherFfiException {
+      // no embedded library in this build — keep the id, drop the handle
+    }
+  }
+
+  // ---- platform → Dart -----------------------------------------------------
+
+  Future<void> _onPlatformCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onTunnelEvent':
+        final args = (call.arguments as Map?)?.cast<Object?, Object?>();
+        // v4.21 — session filter: events from a service instance of an
+        // OLDER tunnel session are dropped. A stale instance being torn
+        // down after a quick reconnect used to deliver a late
+        // `down/destroy` that failed the NEW walk (owner device-test
+        // «در حالت تونل … tunnelStartFailed / destroy»). Events without a
+        // session stamp (older platform builds) stay accepted.
+        final session = args?['session'];
+        if (session is int && session != _tunnelSession) return;
+        final event = args?['event'] as String?;
+        switch (event) {
+          case 'up':
+            _tunnelAlive = true;
+            if (_tunnelUp != null && !_tunnelUp!.isCompleted) {
+              _tunnelUp!.complete(true);
+            }
+          case 'down':
+          case 'revoked':
+            // v4.20 — keep the platform's own reason (establish-failed,
+            // start-threw:<Ex>, destroy…) for the failed screen, and track
+            // the leg's liveness for the walk's post-probe honesty check.
+            _tunnelAlive = false;
+            _tunnelDownReason = (args?['reason'] as String?) ?? event;
+            if (_tunnelUp != null && !_tunnelUp!.isCompleted) {
+              _tunnelUp!.complete(false);
+            }
+            // v4.26 — a teardown WE initiated (user disconnect / walk
+            // cleanup / engine death): the service's onDestroy fires
+            // whenever the system processes the stop — often AFTER the
+            // disconnect already finished. That expected event must never
+            // surface as a failure; the disconnect owns the terminal state
+            // (owner round 4: a clean disconnect used to flip the UI to
+            // `failed(tunnelDown: destroy)` a moment later).
+            if (session is int && session == _tornDownTunnelSession) {
+              break;
+            }
+            // A tunnel that goes down while connected is surfaced
+            // immediately instead of waiting for the next health probe.
+            if (!_connecting && !_disconnecting) {
+              _ticker?.cancel();
+              _ticker = null;
+              _tickerGeneration = null;
+              _jobId = null;
+              _emitFail(
+                event == 'revoked' ? 'tunnelRevoked' : 'tunnelDown',
+                event == 'revoked'
+                    ? 'the VPN was revoked (system UI or another VPN took over)'
+                    : (_tunnelDownReason ?? 'the VPN service went down'),
+              );
+            }
+          case 'permission':
+            if (_permissionAnswer != null && !_permissionAnswer!.isCompleted) {
+              _permissionAnswer!.complete(args?['granted'] == true);
+            }
+        }
+      default:
+        // v4.40 — the desktop window/tray events (no payload; the bridge
+        // owns the decision logic). Unknown methods stay an error.
+        if (call.method == 'onWindowCloseRequested') {
+          onWindowCloseRequested?.call();
+          return;
+        }
+        if (call.method == 'onTrayToggleConnection') {
+          onTrayToggleConnection?.call();
+          return;
+        }
+        if (call.method == 'onNotificationDisconnect') {
+          onNotificationDisconnect?.call();
+          return;
+        }
+        if (call.method == 'quickConnect') {
+          onQuickConnect?.call();
+          return;
+        }
+        throw MissingPluginException(
+          'unknown zedvpn/engine method: ${call.method}',
+        );
+    }
+  }
+
+  /// If the Flutter engine was restarted while a foreground service kept
+  /// the session alive, resume the honest state instead of showing
+  /// `disconnected` while the device is actually tunnelled/proxied.
+  /// v4.19 (#7): BOTH holders are recognized — ZedVpnVpnService (tunnel)
+  /// and CoreHoldService (proxy) — so re-entering the app after swiping it
+  /// away shows the TRUE state (owner: «وقتی وارد اپ میشم مجدد میره رو حالت
+  /// اتصال مجدد»). Proxy resume relies on the in-process core still
+  /// listening on the held port (same process — CoreHoldService kept it
+  /// alive); if the listener is gone the session is honestly dead.
+  ///
+  /// v4.26 hardening (owner round 4 — the «تونل فعاله» complaints after
+  /// reopening the app):
+  ///  * the resume runs under the WALK GENERATION — any user action
+  ///    supersedes it (the old code could emit its starting/connected walk
+  ///    INTO a user-initiated one and fail the machine with
+  ///    illegalTransition, or stop a JUST-STARTED service mid-walk);
+  ///  * `_activeMode`/`_activePort` are set BEFORE the (up to 20 s) probe —
+  ///    a disconnect during the probe used to stop the WRONG holder (the
+  ///    default `proxy` → stopCoreHold) and leave the TUNNEL RUNNING;
+  ///  * the durable job id is adopted so the resumed session's disconnect
+  ///    actually cancels the core (see [_adoptDurableJob]).
+  Future<void> _resyncAfterRestart({bool force = false}) async {
+    // v4.36 — a REAL desktop app (its runner sets the
+    // ZEDVPN_DESKTOP_ENGINE=1 env flag before the engine starts) answers
+    // the same `zedvpn/engine` surface, so the honest resume runs there
+    // too. The TEST hosts never set the flag, keeping the v4.26
+    // resume-window suite's semantics exactly as shipped. Android untouched.
+    final desktop =
+        (Platform.isLinux || Platform.isWindows) &&
+        Platform.environment['ZEDVPN_DESKTOP_ENGINE'] == '1';
+    if (!Platform.isAndroid && !desktop && !force) return;
+    // v4.21 — never race a user-initiated walk: bind() can fire while an
+    // activity recreation spins up a fresh engine, and a zombie probe here
+    // used to stop the LIVE session's VPN service mid-walk.
+    if (_connecting || _disconnecting) return;
+    final gen = _walkGeneration; // v4.26 — the resume lives under this gen
+    try {
+      final status =
+          await _channel.invokeMethod<Map<Object?, Object?>>('vpnStatus') ??
+          const {};
+      if (_stale(gen)) return; // a user action superseded the resync
+      if (status['running'] == true) {
+        final port = (status['port'] as num?)?.toInt() ?? 1819;
+        // v4.26 — the holder identity is known BEFORE the probe: a
+        // disconnect during the probe must stop the RIGHT service.
+        _activePort = port;
+        _activeMode = ConnectionMode.tunnel;
+        if (!await TunnelProbe.isListenerReady(port)) {
+          if (_stale(gen)) return;
+          // Service alive but the core is gone — stop the zombie service; the
+          // user reconnects through the normal flow.
+          await _channel.invokeMethod<void>('stopVpn');
+          await _clearCoreJob();
+          return;
+        }
+        if (_stale(gen)) return;
+        await _adoptDurableJob();
+        await _resumeSession(gen, port, ConnectionMode.tunnel);
+        return;
+      }
+      // Proxy mode: the core-hold service keeps the process (and the
+      // in-process core) alive after the app was swiped away.
+      final hold =
+          await _channel.invokeMethod<Map<Object?, Object?>>('coreHoldStatus') ??
+          const {};
+      if (_stale(gen)) return;
+      if (hold['running'] != true) return;
+      final port = (hold['port'] as num?)?.toInt() ?? 1819;
+      _activePort = port;
+      _activeMode = ConnectionMode.proxy;
+      if (!await TunnelProbe.isListenerReady(port)) {
+        if (_stale(gen)) return;
+        // Process alive but the core is gone — release the hold; the user
+        // reconnects through the normal flow.
+        await _channel.invokeMethod<void>('stopCoreHold');
+        await _clearCoreJob();
+        return;
+      }
+      if (_stale(gen)) return;
+      await _adoptDurableJob();
+      await _resumeSession(gen, port, ConnectionMode.proxy);
+    } on PlatformException {
+      // platform not ready yet — the next connect() will sort it out
+    } on SocketException {
+      // probe failed — treat as not connected
+    }
+  }
+
+  /// The shared resume walk (legal per §8: starting → connecting →
+  /// connected) once a live listener on [port] was proven. v4.26 —
+  /// generation-guarded (a user action supersedes the resume) and a FAILED
+  /// resume probe tears the zombie session down instead of leaving a
+  /// half-alive service for the next connect to fight.
+  Future<void> _resumeSession(int gen, int port, ConnectionMode mode) async {
+    _activePort = port;
+    _activeMode = mode;
+    // Lantern: a recreated isolate adopts the still-running sidecar so the
+    // ticker follows it and disconnect stops it.
+    if (port == TransportModes.lantern.socksEndpoint.port &&
+        await _lanternExitReason() == null) {
+      _lanternActive = true;
+      // Battery audit — no 1 s watch here: the connect walk that needed
+      // it is long over, and the steady ticker checks the sidecar every
+      // tick. A resumed Lantern session used to keep a platform-channel
+      // call firing EVERY SECOND until disconnect.
+    }
+    try {
+      final result = await TunnelProbe().trace(
+        port: port,
+        timeout: _probeTimeout,
+      );
+      if (_stale(gen)) return;
+      _emitState(VpnState.starting);
+      _emitState(VpnState.connecting);
+      if (mode == ConnectionMode.proxy) {
+        _emit(EngineEndpointChanged(ProxyEndpoint(
+          modeId: ProtocolId.auto, // a resumed session: only the port is known
+          host: '127.0.0.1',
+          port: port,
+          supportsUdp: false,
+          isReady: true,
+        )));
+      }
+      _emit(statsEvent(result));
+      _emitExitLocation(result);
+      _emitState(VpnState.connected);
+      // v4.31 — same pseudo-country resolution as the fresh walk (a Tor
+      // exit answers loc=T1; the real country comes from Onionoo by IP).
+      if (result.countryIsPseudo && result.exitIp != null) {
+        unawaited(_resolveExitCountry(gen, port, result.exitIp!));
+      }
+      _startTicker(gen);
+    } catch (_) {
+      if (_stale(gen)) return;
+      // The session is a zombie (listener up, data path dead) — stop it so
+      // the user's next connect starts clean instead of losing the bind
+      // race against a listener nothing serves.
+      await _hardCleanup();
+    }
+  }
+
+  /// v4.26 — test seam for [_resyncAfterRestart] (the platform gate keeps
+  /// it inert on the desktop VM; tests drive it with [force]).
+  @visibleForTesting
+  Future<void> debugResync() => _resyncAfterRestart(force: true);
+
+  @visibleForTesting
+  Future<void> debugTick() => _tick();
+}
+
+class _PlatformPaths {
+  const _PlatformPaths({
+    required this.filesDir,
+    required this.nativeLibraryDir,
+    this.lyrebirdPath,
+    this.psiphonPath,
+    this.torPath,
+  });
+
+  final String filesDir;
+  final String nativeLibraryDir;
+
+  /// v4.36 — optional platform-resolved child-core paths (null on Android:
+  /// the Kotlin channel answers only the two legacy fields, so the Android
+  /// arg strings stay exactly as before).
+  final String? lyrebirdPath;
+  final String? psiphonPath;
+
+  /// Windows «Tor over WARP»: the bundled tor.exe (null elsewhere and on an
+  /// older runner — the adapter then looks beside the executable).
+  final String? torPath;
+}
+
+
+/// IAPE — one live session the engine learns from. Holds only quality
+/// measurements (no traffic content, no destinations).
+class _IapeSession {
+  _IapeSession(this.cand, this.ctx, {required this.auto, required this.tunnel});
+
+  final IapeCandidate cand;
+  final NetworkContext ctx;
+  final bool auto;
+  final bool tunnel;
+  final DateTime startedAt = DateTime.now();
+
+  int drops = 0;
+  bool recovering = false;
+  DateTime? dropAt;
+  int? recoveryMs;
+  int? cpuStartMs;
+
+  double _pingSum = 0;
+  int _pingN = 0;
+  double? get avgPing => _pingN == 0 ? null : _pingSum / _pingN;
+
+  int? _lastDown, _lastUp;
+  DateTime? _lastAt;
+  double peakDownKbps = 0, peakUpKbps = 0;
+
+  Duration get uptime => DateTime.now().difference(startedAt);
+
+  void onPing(int ms) {
+    if (ms <= 0 || ms > 60000) return;
+    _pingSum += ms;
+    _pingN += 1;
+  }
+
+  /// Cumulative TUN byte counters → the session's peak observed rates.
+  void onCounters(int down, int up) {
+    final now = DateTime.now();
+    final at = _lastAt;
+    if (at != null && _lastDown != null && _lastUp != null) {
+      final dt = now.difference(at).inMilliseconds / 1000;
+      if (dt >= 1) {
+        final dk = (down - _lastDown!) * 8 / 1000 / dt;
+        final uk = (up - _lastUp!) * 8 / 1000 / dt;
+        if (dk > peakDownKbps) peakDownKbps = dk;
+        if (uk > peakUpKbps) peakUpKbps = uk;
+      }
+    }
+    _lastDown = down;
+    _lastUp = up;
+    _lastAt = now;
+  }
+}

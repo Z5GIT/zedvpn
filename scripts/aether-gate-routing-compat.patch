@@ -1,0 +1,20 @@
+diff --git a/aether/src/psiphon.rs b/aether/src/psiphon.rs
+index 6816072..1e62f90 100644
+--- a/aether/src/psiphon.rs
++++ b/aether/src/psiphon.rs
+@@ -1203,7 +1203,14 @@ async fn relay_to(
+     count: crate::socks::Count,
+ ) -> Result<()> {
+     let routed = crate::socks::routes_given();
+-    let through = crate::upstream::Upstream::parse(&format!("socks5://{}", running.socks))?;
++    // Zed VPN patch (scripts/aether-gate-routing-compat.patch, ported to 2.5.0): with the Family
++    // Shield loopback gate armed, Psiphon's own listener demands the session secret
++    // (LocalProxyAuthLoopback, set in build_config), so the routed front dials it with RFC 1929.
++    let through = crate::upstream::Upstream::parse(&format!(
++        "socks5://{}{}",
++        crate::loopback_gate::userinfo().unwrap_or_default(),
++        running.socks
++    ))?;
+     let connector = move |host: String, port: u16| {
+         let through = through.clone();
+         async move {

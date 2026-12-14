@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.1.0 — the widget palette: the app's own tokens (textPrimary,
+     textSecondary, accentConnected) mirrored for RemoteViews, which
+     cannot read the Flutter theme. -->
+<resources>
+    <color name="widgetInk">#F4F7FD</color>
+    <color name="widgetMuted">#8C97AD</color>
+    <color name="widgetAccent">#2563EB</color>
+</resources>

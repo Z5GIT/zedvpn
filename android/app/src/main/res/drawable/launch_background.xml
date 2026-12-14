@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- UI polish 12-11 — pre-12 splash: the flat brand field
+     (@color/splash_bg — one day field for both modes) + the app's own icon (splash_logo:
+     144 dp canvas, icon 120 dp), centred — the first Flutter frame of
+     SplashGate draws the very same picture. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/splash_bg" />
+    <item>
+        <bitmap
+            android:gravity="center"
+            android:src="@drawable/splash_logo" />
+    </item>
+</layer-list>

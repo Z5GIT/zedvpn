@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- M2 tunnel foreground-service notification (the app's own language
+         set is fa-first, but Android falls back to the default locale
+         strings; fa lives in values-fa). -->
+    <string name="vpn_channel_name">Zed VPN tunnel</string>
+    <string name="vpn_notification_title">Zed VPN</string>
+    <string name="vpn_notification_text">Tunnel service is running</string>
+    <!-- v4.41 (round 17, item 12): the notifications' Disconnect action. -->
+    <string name="vpn_notification_disconnect">Disconnect</string>
+    <!-- v4.19 (#7): the proxy-mode process-hold service notification. -->
+    <string name="core_channel_name">Zed VPN proxy</string>
+    <string name="core_notification_title">Zed VPN</string>
+    <string name="core_notification_text">Proxy service is running</string>
+
+    <!-- v2.1.0 (the owner's decree, 2026-11-17) — the control-center
+         surfaces: the quick-settings tile + the home screen widget. -->
+    <string name="tile_label">Zed VPN</string>
+    <string name="tile_state_connected">Connected</string>
+    <string name="tile_state_disconnected">Disconnected</string>
+    <string name="widget_state_connected">Connected &amp; secure</string>
+    <string name="widget_state_disconnected">Disconnected</string>
+    <string name="widget_toggle_desc">Toggle the connection</string>
+    <string name="widget_description">The Zed VPN connection card</string>
+
+    <!-- v1.0.1 (motion-line merge) — the 4×2 brand-dark home widget
+         (ZedVpnHomeWidget): its own label + the live status line and
+         action button the services and the Dart walk push. -->
+    <string name="widget_label">Zed VPN</string>
+    <string name="widget_status_connected">Protected — the tunnel is up</string>
+    <string name="widget_status_connecting">Connecting…</string>
+    <string name="widget_status_idle">You are not connected</string>
+    <string name="widget_action_connect">Connect</string>
+    <string name="widget_action_disconnect">Disconnect</string>
+</resources>

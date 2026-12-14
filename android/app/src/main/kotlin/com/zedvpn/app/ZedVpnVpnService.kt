@@ -1,0 +1,1003 @@
+package com.zedvpn.app
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import java.io.File
+
+import dev.zeptun.Zeptun
+
+/// The whole-device tunnel («حالت اتصال: تونل»): establishes the TUN
+/// interface through [VpnService.Builder] and hands its descriptor to the
+/// embedded zeptun engine via the upstream JNI bridge (architecture B+).
+///
+/// Routing facts (prompt §4 + zeptun Android wiki, frozen pins):
+///  * the SYSTEM owns the routes — `Builder` includes/excludes, `auto_route`
+///    stays off (the mobile build drops the route module entirely);
+///  * route-loop prevention: [Builder.addDisallowedApplication] exempts the
+///    app's own uid (covers Aether, the UI and zeptun) AND zeptun's protect
+///    callback routes its upstream sockets via `VpnService.protect`;
+///  * the TUN parameters mirror zeptun's mobile preset defaults exactly:
+///    MTU 1500, address 172.19.0.1/30 (device default), DNS 172.19.0.2
+///    (dnsAddress4 = host(2) of the /30, answered by the fake-IP DNS).
+///
+/// The service is START_NOT_STICKY on purpose: the Aether core runs
+/// in-process, so a sticky restart after process death would bring the
+/// tunnel up with a DEAD core — a silent black hole. If the process dies,
+/// the tunnel dies with it and the user reconnects (honest failure).
+class ZedVpnVpnService : VpnService() {
+
+    companion object {
+        /// Battery 2.2: bounded wait for counter reads before nativeStop.
+        private const val QUIESCE_MS = 2_000L
+        const val EXTRA_PORT = "port"
+
+        /// v4.31 — the selected mode carries UDP or not: every tor/psiphon
+        /// family mode reaches the internet over TCP only (transport_modes
+        /// `tcpOnly`; the core's socks listener accepts the UDP ASSOCIATE
+        /// and then silently DROPS every non-DNS datagram, socks.rs
+        /// “this listener reaches the internet over tcp only”). With UDP
+        /// left enabled in zeptun, the device's QUIC/UDP flows vanish into
+        /// that black hole — apps hang retransmitting instead of falling
+        /// back to TCP (owner round 7: «تونل در لوکیشن های سایفون نمیتونه
+        /// خوب دیتا رو رد کنه … به مقدار دیتا رد و بدل میشه و بعد دویاره
+        /// دیتایی رد نمیشه» — proxy on the same port worked). With
+        /// `handler.socks5.udp = "disabled"` zeptun REFUSES the flow at
+        /// open (handler.zig udpOpen) and answers ICMP port-unreachable
+        /// (stack/udp.zig → icmp.sendUnreachable) — the honest
+        /// "this network has no UDP" every app falls back from.
+        const val EXTRA_TCP_ONLY = "tcpOnly"
+
+        /// v4.38 — the psiphon family's strict-socks handshake (owner round
+        /// 13 addendum: «هسته تونل در همه نسخه‌ها … در حالت تونل با اینکه
+        /// متصل نشان میدهد، هسته تونل درست دیتا رد و بدل نمیکنه» while the
+        /// same port's proxy worked). The psiphon family's SOCKS target —
+        /// 1821 (aether relays raw into psiphon's local proxy) or 1819
+        /// handed to psiphon in -only mode — is psiphon-tunnel-core's
+        /// goptlib server, whose socksFlushReadBuffer
+        /// (psiphon/common/goptlib/socks.go) treats ANY byte still buffered
+        /// after a SOCKS message as a fatal error and closes the
+        /// connection. zeptun's defaults pipeline the handshake
+        /// (encodeHandshake pipeline=true: greeting+request in one write;
+        /// handler.zig auto→on without auth, and pooled connections
+        /// ALWAYS) and attach optimistic data to the request
+        /// (sendWithEarly) — every TCP flow of the psiphon TUNNEL died
+        /// right at the handshake, while the walk's own probe speaks
+        /// strictly sequential SOCKS5 and passed, so the tunnel showed
+        /// Connected over a dead data path. `pipeline = false` +
+        /// `optimistic_data = false` make zeptun's client fully sequential
+        /// — byte-level proof: scripts/psiphon_socks_pipeline_check.py; the
+        /// same two keys land in the Dart test mirror
+        /// (ZeptunConfigToml) and the desktop builders
+        /// (desktop_shared/desktop_engine.cpp). Deliberately additive and
+        /// psiphon-scoped: every other mode keeps the pipelined default
+        /// (aether's own socks.rs and tor's aether-served listener read
+        /// sequentially from the stream — pipelining is harmless there).
+        const val EXTRA_SOCKS_STRICT = "socksStrict"
+
+        /// v4.21 — the Dart-side tunnel-session stamp (see MainActivity's
+        /// startVpn): every event THIS instance emits carries it back so the
+        /// adapter can drop the stale instance's late `down/destroy` events
+        /// (owner device-test: «در حالت تونل … tunnelStartFailed / destroy»
+        /// from a service that was already being torn down).
+        const val EXTRA_SESSION = "session"
+
+        /// v4.41 (owner round 17, item 4) — the per-app tunneling pick:
+        /// "all" (whole-device TUN, the standing behavior), "allow" (ONLY
+        /// these packages through the TUN) or "disallow" (everything
+        /// EXCEPT these packages). Applied through the Builder's
+        /// allow/disallow lists — mutually exclusive, so a degenerate
+        /// allow-list (empty, or every entry uninstalled) falls back to
+        /// the whole-device rule set.
+        const val EXTRA_APP_MODE = "appMode"
+        const val EXTRA_APPS = "apps"
+
+        /// v1.1.0 — hybrid per-tunnel routing: the JSON policy (profile,
+        /// tunnels with their SOCKS5 endpoints — default first — and the
+        /// user's rules). Present only for a hybrid protocol with routing
+        /// on; absent = the unchanged single-upstream tunnel.
+        const val EXTRA_HYBRID_ROUTING = "hybridRouting"
+
+        /// Traffic Analytics — the profile (protocol id) this tunnel's usage
+        /// is booked under, and the route id of a single-tunnel protocol.
+        /// Absent (older Dart) = "unknown" / the profile itself.
+        const val EXTRA_ANALYTICS_PROFILE = "analyticsProfile"
+
+        /// v4.41 (owner round 17, item 12) — the notification's «قطع اتصال»
+        /// action. Handled at the very top of onStartCommand: the STORE
+        /// owns the full teardown (core + TUN + state machine), so the
+        /// service only forwards the request to Dart; the grace-timer
+        /// fallback stops the TUN itself if no engine answers (the app
+        /// process was killed) — no orphaned tunnel.
+        const val ACTION_DISCONNECT = "com.zedvpn.app.DISCONNECT"
+        private const val TAG = "ZedVpnVpn"
+        private const val CHANNEL_ID = "zedvpn_vpn"
+        private const val NOTIFICATION_ID = 1
+
+        // ZeptunStats field order (include/zeptun.h): 0 rx_packets,
+        // 1 rx_bytes, 2 tx_packets, 3 tx_bytes. TUN rx = device → engine
+        // (upload from the user's perspective); TUN tx = download.
+        private const val STATS_RX_BYTES = 1
+        private const val STATS_TX_BYTES = 3
+        /// zeptun.h ZEPTUN_ERR_ALREADY_RUNNING: an engine already exists.
+        private const val ZEPTUN_ERR_ALREADY_RUNNING = -7
+
+        @Volatile
+        private var instance: ZedVpnVpnService? = null
+
+        /// v4.26 — the tunnel-session generation bookkeeping. [noteStart]
+        /// records the session the Dart side is STARTING; [requestStop]
+        /// records the stop. A `startForegroundService` delivery can land
+        /// AFTER a `stopService` was already processed (OEM scheduler
+        /// orderings) — that straggler start used to establish a TUN
+        /// nobody owned while the app showed «disconnected» (owner round 4:
+        /// «فقط اتصال هسته اول قطع میشه و همچنان تونل برقراره»). A start
+        /// whose session is ≤ the stop generation now tears itself down.
+        @Volatile
+        private var liveSession = 0
+
+        @Volatile
+        private var stopGeneration = 0
+
+        /// MainActivity.startVpn calls this BEFORE startForegroundService.
+        fun noteStart(session: Int) {
+            liveSession = session
+        }
+
+        /// v4.26 — the hardened stop path (MainActivity.stopVpn):
+        ///  1. bump the stop generation — any start still in flight for a
+        ///     session ≤ it self-terminates in onStartCommand;
+        ///  2. tell the LIVE instance (if any) to tear zeptun + the TUN
+        ///     down right now — `stopService()` alone only asks the system
+        ///     to schedule onDestroy;
+        ///  3. stopService as the belt-and-braces lifecycle call.
+        fun requestStop(context: Context) {
+            if (liveSession > stopGeneration) stopGeneration = liveSession
+            instance?.stopFromUser()
+            try {
+                context.stopService(
+                    Intent(context, ZedVpnVpnService::class.java),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "stopService threw", t)
+            }
+        }
+
+        fun status(): Map<String, Any?> {
+            val svc = instance ?: return mapOf("running" to false, "port" to null)
+            // Battery 2.4: STOP_FAILED is neither a healthy tunnel nor a
+            // clean disconnect — never report it as running (the Dart resync
+            // would adopt it as Connected); say what it is instead.
+            val st = svc.engine.state()
+            if (st == com.zedvpn.app.analytics.EngineLifecycle.State.STOP_FAILED) {
+                return mapOf(
+                    "running" to false,
+                    "port" to svc.socksPort,
+                    "engine" to st.name,
+                    "stopFailed" to true,
+                    "error" to "engine-stop-failed:" +
+                        (svc.engine.lastStopError?.let { svc.describeChain(it) } ?: "unknown"),
+                )
+            }
+            return mapOf("running" to true, "port" to svc.socksPort, "engine" to st.name)
+        }
+
+        fun counters(): Map<String, Any?> {
+            val svc = instance
+                ?: return mapOf("rxBytes" to -1L, "txBytes" to -1L)
+            return mapOf(
+                "rxBytes" to svc.readCounter(STATS_RX_BYTES),
+                "txBytes" to svc.readCounter(STATS_TX_BYTES),
+            )
+        }
+    }
+
+    @Volatile private var descriptor: ParcelFileDescriptor? = null
+    private var socksPort: Int = 1819
+    @Volatile private var zeptunUp = false
+    @Volatile private var meteredLive = false
+    // Battery 2.2: every nativeCounter call goes through this gate.
+    private val counterGate = com.zedvpn.app.analytics.CounterReadGate()
+    // Battery 2.3: one engine at a time; teardown only after nativeStop.
+    private val engine = com.zedvpn.app.analytics.EngineLifecycle(counterGate, QUIESCE_MS)
+    private var meteredProfile = ""
+
+    /// v4.31 — the udp mode zeptun is CURRENTLY serving; a mode switch
+    /// between a UDP-carrying leg and a TCP-only one on the SAME port
+    /// (e.g. MASQUE 1819 → PSIPHON ONLY 1819) must restart zeptun, exactly
+    /// like a port change — the blackhole/ICMP behaviour differs.
+    private var socksTcpOnly: Boolean = false
+
+    /// v4.38 — the strict-socks handshake zeptun is CURRENTLY serving
+    /// (psiphon family only); same restart semantics as [socksTcpOnly].
+    private var socksStrictLive: Boolean = false
+
+    /// v4.41 — the per-app tunneling key ("mode|sorted,packages") the TUN
+    /// is CURRENTLY configured with; a change restarts the tunnel exactly
+    /// like a port change (an already-established TUN cannot be re-scoped).
+    private var liveAppsKey: String = "all|"
+
+    /// v1.1.0 — the hybrid-routing key (profile + route servers) zeptun is
+    /// CURRENTLY serving; "" = unrouted. Rules alone never restart the
+    /// tunnel (they update live through HybridRouter.update); a different
+    /// profile or set of route servers does, like a port change.
+    private var liveRoutingKey: String = ""
+
+    /// Family Shield: whether the running zeptun was started shielded (IPv6
+    /// captured, DNS hijack, routed callbacks). Toggling it restarts the
+    /// tunnel like a port change; rule edits alone never do.
+    @Volatile private var liveShield: Boolean = false
+
+    /// Family Shield 2.1 — the loopback-gate session zeptun authenticates
+    /// with (secret prefix; a new session restarts zeptun).
+    private var liveGateKey: String = ""
+
+    /// Traffic Analytics: the profile of the current start intent.
+    private var analyticsProfile: String = "unknown"
+
+    private fun analyticsRoutes(
+        routing: com.zedvpn.app.routing.HybridRouter.Config?,
+    ): List<String> = routing?.endpoints?.keys?.toList() ?: listOf(analyticsProfile)
+
+    /// v4.21 — the session stamp from the start intent (0 when absent,
+    /// e.g. an external start); echoed on EVERY event this instance emits.
+    private var sessionId: Int = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        // Family Shield phase 2: start reading the cached category lists now,
+        // so the first armed snapshot does not wait for them.
+        runCatching { com.zedvpn.app.shield.ShieldLists.preload(this) }
+        // v2.1.0 — the control-center surfaces: the tile/widget read
+        // this instance's existence as their LIVE state; announce it.
+        runCatching { ZedVpnWidgetProvider.pushUpdate(this) }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // v4.41 — the notification's Disconnect action: never reaches the
+        // start path (the service is already foreground; the action was
+        // posted from its live notification).
+        if (intent?.action == ACTION_DISCONNECT) {
+            Log.i(TAG, "disconnect requested from the notification")
+            EngineBridge.invoke(
+                "onNotificationDisconnect",
+                mapOf("session" to sessionId),
+            )
+            // The honest fallback: if no Dart engine answers within the
+            // grace window (process killed), stop the tunnel ourselves.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                {
+                    if (instance === this && zeptunUp) stopFromUser()
+                },
+                600,
+            )
+            return START_NOT_STICKY
+        }
+        startForegroundCompat()
+        val port = intent?.getIntExtra(EXTRA_PORT, 1819) ?: 1819
+        socksPort = port
+        sessionId = intent?.getIntExtra(EXTRA_SESSION, 0) ?: 0
+        val tcpOnly = intent?.getBooleanExtra(EXTRA_TCP_ONLY, false) ?: false
+        val socksStrict = intent?.getBooleanExtra(EXTRA_SOCKS_STRICT, false) ?: false
+        // v4.41 — the per-app tunneling pick (older Dart halves send
+        // nothing; "all" + an empty list keeps the whole-device rule set).
+        val appMode = intent?.getStringExtra(EXTRA_APP_MODE) ?: "all"
+        @Suppress("UNCHECKED_CAST")
+        val apps = (intent?.getStringArrayListExtra(EXTRA_APPS) ?: arrayListOf())
+            .filter { it.isNotBlank() }
+        val routing = com.zedvpn.app.routing.HybridRouter.parse(
+            intent?.getStringExtra(EXTRA_HYBRID_ROUTING),
+        )
+        analyticsProfile = intent?.getStringExtra(EXTRA_ANALYTICS_PROFILE)
+            ?: routing?.profile ?: "unknown"
+
+        // v4.26 — the straggler gate: this start was superseded by a stop
+        // (a `stopVpn` processed while the start delivery was still in
+        // flight — the lost-cancel window's platform half). Establishing
+        // the TUN here would orphan it: nobody is waiting for `up`.
+        if (sessionId != 0 && sessionId <= stopGeneration) {
+            Log.i(
+                TAG,
+                "stale tunnel start (session $sessionId ≤ stop $stopGeneration) — refusing",
+            )
+            stopTunnel("stale-start")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // v4.28 — the zeptun PRE-FLIGHT (owner round 5: «tunnel start
+        // failed start-threw:NoClassDefFoundError»). NoClassDefFoundError is
+        // the RETRY face of an earlier, swallowed class-init failure: the
+        // first System.loadLibrary("zeptun-jni") threw (an
+        // UnsatisfiedLinkError — a missing .so, a missing symbol, a rejected
+        // alignment…), the object's <clinit> stays failed for the REST of
+        // the process, and every later touch degrades to a bare
+        // NoClassDefFoundError that names NOTHING. The old
+        // start-threw:<simpleName> surfaced exactly that anonymous retry
+        // face. The pre-flight forces the load HERE — before any TUN
+        // exists — and reports the FULL cause chain plus the on-disk
+        // nativeLibraryDir listing, so the next device report names the
+        // real missing piece instead of a bare retry symptom.
+        try {
+            Zeptun.nativeVersion()
+        } catch (t: Throwable) {
+            val dir = applicationInfo.nativeLibraryDir
+            Log.e(
+                TAG,
+                "zeptun bridge load failed (nativeLibraryDir=$dir: " +
+                    "${File(dir).list()?.joinToString(prefix = "[", separator = ", ", postfix = "]")})",
+                t,
+            )
+            EngineBridge.emit(downEvent("zeptun-load-failed:${describeChain(t)}"))
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // v4.19 (#1 hardening): the tunnel leg is the one place where a
+        // thrown Java-level error used to KILL the process mid-connection
+        // (an UnsatisfiedLinkError from the JNI bridge, a lifecycle
+        // exception…). Every throwable is now converted into the honest
+        // "down" event — Dart fails the walk with tunnelStartFailed and the
+        // app survives to show it. Native crashes (SIGSEGV inside the
+        // embedded cores) stay uncatchable, as everywhere on Android — the
+        // uncaught-exception breadcrumb in MainActivity covers the Java
+        // seam and adb logcat remains the native-truth source.
+        try {
+            // v4.31b — the reason STRING (was a bare boolean): a zeptun
+            // config/start failure used to surface as «establish-failed",
+            // the VPN-consent/establish message — exactly the masquerade
+            // that hid v4.31's TOML type error for a whole device round.
+            // Each stage now names itself: consent/establish failures stay
+            // "establish-failed", a nativeStart rc≠0 is
+            // "zeptun-start-failed:rc=N".
+            val failReason = startTunnel(port, tcpOnly, socksStrict, appMode, apps, routing)
+            if (failReason != null) {
+                Log.e(TAG, "tunnel start refused: $failReason")
+                EngineBridge.emit(downEvent(failReason))
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "tunnel start threw", t)
+            EngineBridge.emit(downEvent("start-threw:${describeChain(t)}"))
+            stopTunnel("start-threw")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_NOT_STICKY
+    }
+
+    /// v4.28 — the full throwable chain for the emitted reason:
+    /// `NoClassDefFoundError: … caused by UnsatisfiedLinkError: dlopen
+    /// failed: …`. The bare simpleName hid everything the diagnosis needs;
+    /// the chain is bounded so a UI reason line never becomes a dump.
+    private fun describeChain(t: Throwable): String {
+        val sb = StringBuilder(t.javaClass.simpleName)
+        t.message?.takeIf { it.isNotBlank() }?.let { sb.append(": ").append(it) }
+        var cause = t.cause
+        var budget = 300
+        while (cause != null && budget > 0) {
+            val part =
+                " caused by ${cause.javaClass.simpleName}: ${cause.message ?: ""}"
+            sb.append(part)
+            budget -= part.length
+            cause = cause.cause
+        }
+        return sb.toString().take(500)
+    }
+
+    /// v4.26 — the synchronous user-stop path (companion [requestStop]):
+    /// zeptun + TUN down immediately, the foreground notification removed,
+    /// the service stopped. `stopService()` remains as the lifecycle call;
+    /// onDestroy's own stopTunnel is idempotent.
+    fun stopFromUser() {
+        stopTunnel("user-stop")
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /// v4.21 — event maps stamped with THIS instance's session id.
+    private fun upEvent(port: Int): Map<String, Any?> =
+        mapOf("event" to "up", "port" to port, "session" to sessionId)
+
+    private fun downEvent(reason: String): Map<String, Any?> =
+        mapOf("event" to "down", "reason" to reason, "session" to sessionId)
+
+    /// v4.31b — returns null on success, the failure REASON otherwise (the
+    /// stage-named string Dart's tunnelStartFailed shows verbatim).
+    private fun startTunnel(
+        port: Int,
+        tcpOnly: Boolean,
+        socksStrict: Boolean,
+        appMode: String,
+        apps: List<String>,
+        routing: com.zedvpn.app.routing.HybridRouter.Config? = null,
+    ): String? {
+        // Battery 2.3: an old engine still stopping (or failed to stop) owns
+        // the TUN and the native context: no second engine, no new descriptor.
+        // (Early exit only; the authoritative gate is the reservation below.)
+        if (engine.stopBusy()) {
+            Log.w(TAG, "start refused: previous engine ${engine.state()}")
+            return "engine-stopping:${engine.state()}"
+        }
+        // Family Shield 2.1 — the loopback gate session (armed by the Dart
+        // walk BEFORE startVpn — step 1a; arming after this point rotated the
+        // secret under a running zeptun, which then failed RFC 1929 on every
+        // Psiphon / Lantern flow): zeptun authenticates with its secret
+        // (Psiphon's and Lantern's listeners demand it; Aether admits zeptun
+        // as its own process either way). Lantern under the gate is TCP-only:
+        // sing-box's SOCKS UDP relay re-latches to any sender on loopback.
+        val gate = com.zedvpn.app.shield.LoopbackSession.current(this)
+        val tcpOnly = tcpOnly || (gate != null && port == com.zedvpn.app.shield.SocksAuth.Listener.LANTERN.port)
+        val gateKey = gate?.secret?.take(8) ?: ""
+        val routingKey = routing?.key ?: ""
+        // Family Shield — compiled and handed to libzeptun-jni BEFORE any
+        // TUN exists; the snapshot is in force before the first packet. A
+        // shield the user enabled that can not be installed refuses the
+        // start (fail-closed) instead of connecting unfiltered.
+        val shieldPlan = com.zedvpn.app.shield.FamilyShield.prepareStart(this, appMode, apps, port)
+        shieldPlan.error?.let { return it }
+        if (zeptunUp) {
+            // v4.20: a mode switch (e.g. 1819 → 1820) between connects used
+            // to keep serving the OLD port — zeptun would relay into a
+            // listener nothing serves anymore. A different target is a
+            // full restart; the same target is the plain "already serving"
+            // re-entry (activity restart re-invoked the service).
+            // v4.31: the UDP mode counts as part of the target — the same
+            // port with a different tcpOnly answers flows differently
+            // (ICMP-unreachable vs relayed UDP ASSOCIATE).
+            // v4.38: the strict-socks handshake counts too — the same port
+            // with a different socksStrict dials differently (pipelined vs
+            // sequential), so a psiphon mode switching in or out restarts.
+            // v4.41 — the per-app set counts as part of the target too:
+            // an established TUN cannot be re-scoped, so a changed app
+            // mode/list restarts it (same semantics as a port change).
+            val appsKey = "$appMode|${apps.sorted().joinToString(",")}"
+            if (port != socksPort || tcpOnly != socksTcpOnly ||
+                socksStrict != socksStrictLive || appsKey != liveAppsKey ||
+                routingKey != liveRoutingKey || shieldPlan.active != liveShield ||
+                gateKey != liveGateKey
+            ) {
+                Log.i(
+                    TAG,
+                    "socks target changed $socksPort/$socksTcpOnly/$socksStrictLive/" +
+                        "$liveAppsKey -> $port/$tcpOnly/$socksStrict/$appsKey; " +
+                        "restarting zeptun",
+                )
+                stopTunnel("port-change")
+            } else {
+                // Same tunnel: only the rules may differ — apply them live.
+                if (routing != null) {
+                    com.zedvpn.app.routing.HybridRouter.update(this, routing)
+                }
+                // Family Shield: prepareStart swapped the new snapshot into
+                // the running engine; re-check the flows already open.
+                if (shieldPlan.active) {
+                    try { Zeptun.nativeRevalidateFlows() } catch (t: Throwable) { Log.w(TAG, "revalidate failed", t) }
+                }
+                // Traffic Analytics: a different protocol on the same target
+                // books its usage under its own profile from here on (a new
+                // session; the earlier one closes with its last flush).
+                if (meteredLive && meteredProfile != analyticsProfile) {
+                    // Battery 2.2: one live read = old session's final
+                    // snapshot + new session's base; refused if unreadable
+                    // (the old session keeps booking).
+                    if (com.zedvpn.app.analytics.TrafficMeter.begin(
+                            this, analyticsProfile, analyticsRoutes(routing), ::readCounter,
+                            liveEngine = true,
+                        )) meteredProfile = analyticsProfile
+                }
+                EngineBridge.emit(upEvent(port))
+                return null
+            }
+        }
+        // Battery 2.4 — the start RESERVATION: STOPPED -> STARTING with a
+        // token, atomically, BEFORE any descriptor exists. Everything this
+        // start creates (TUN fd, meter session, routed policy) belongs to the
+        // token until the native start resolves; a stop/revoke/destroy that
+        // arrives meanwhile is recorded by the lifecycle and carried out by
+        // THIS thread right after the native call returns — never dropped,
+        // never concurrent with nativeStart. A second start is refused here.
+        val token = engine.reserveStart() ?: run {
+            Log.w(TAG, "start refused: engine ${engine.state()}")
+            return "engine-stopping:${engine.state()}"
+        }
+        var nativeCalled = false
+        var nativeOk = false
+        return try {
+            startReserved(
+                token, port, tcpOnly, socksStrict, appMode, apps, routing,
+                gate, gateKey, routingKey, shieldPlan,
+                onNativeCall = { nativeCalled = true },
+                onNativeOk = { nativeOk = true },
+            )
+        } catch (t: Throwable) {
+            when {
+                // the engine exists: stop it through the lifecycle (recorded
+                // now, run by startSucceeded, or a plain stop if already up)
+                nativeOk -> {
+                    stopTunnel("start-threw")
+                    engine.startSucceeded(token)
+                }
+                // nativeStart itself threw: its effect is unknown -> the
+                // idempotent nativeStop, then the start's own cleanup
+                nativeCalled -> engine.startFailed(
+                    token, com.zedvpn.app.analytics.EngineLifecycle.StartFailure.UNKNOWN,
+                    cleanup = { startCleanup() },
+                    nativeStop = { nativeStopReporting("start-threw") },
+                )
+                else -> engine.startFailed(
+                    token, com.zedvpn.app.analytics.EngineLifecycle.StartFailure.NO_ENGINE,
+                    cleanup = { startCleanup() },
+                )
+            }
+            throw t
+        }
+    }
+
+    /// Battery 2.4 — the part of [startTunnel] that runs under the start
+    /// reservation [token]. Every return path resolves the token.
+    private fun startReserved(
+        token: com.zedvpn.app.analytics.EngineLifecycle.StartToken,
+        port: Int,
+        tcpOnly: Boolean,
+        socksStrict: Boolean,
+        appMode: String,
+        apps: List<String>,
+        routing: com.zedvpn.app.routing.HybridRouter.Config?,
+        gate: com.zedvpn.app.shield.LoopbackSession.Session?,
+        gateKey: String,
+        routingKey: String,
+        shieldPlan: com.zedvpn.app.shield.FamilyShield.StartPlan,
+        onNativeCall: () -> Unit,
+        onNativeOk: () -> Unit,
+    ): String? {
+        fun abort(reason: String): String {
+            engine.startFailed(
+                token, com.zedvpn.app.analytics.EngineLifecycle.StartFailure.NO_ENGINE,
+                cleanup = { startCleanup() },
+            )
+            return reason
+        }
+        // v4.29 — the cold-start adoption (run #53 on the apk-smoke gate:
+        // «Builder.establish() returned null» DESPITE the granted
+        // ACTIVATE_VPN appop). establish()'s FIRST gate is system-side
+        // in-memory state, not the appop: after a system_server boot (or
+        // any start that skipped the Dart walk's prepareVpn leg) Vpn's
+        // mOwnerUID is still the legacy-VPN uid and establish() honestly
+        // returns null — AOSP Vpn.java: «if (Binder.getCallingUid() !=
+        // mOwnerUID) return null;» BEFORE the appop check. One prepare()
+        // call fixes the state ITSELF: with consent already granted,
+        // VpnService.prepare() adopts our package system-side
+        // (Vpn.prepare → prepareInternal → mOwnerUID = our uid) and
+        // returns null — no dialog. It returns an INTENT only when consent
+        // is genuinely missing (establish would refuse anyway); the Dart
+        // walk's own prepareVpn leg surfaces the dialog there. On the
+        // normal connected path this call is a pure no-op (already the
+        // current prepared package → prepare returns true → null intent).
+        if (VpnService.prepare(this) != null) {
+            Log.e(TAG, "consent missing (prepare returned an intent) — refusing to establish")
+            return abort("establish-failed")
+        }
+        val builder = Builder()
+            .setSession("Zed VPN")
+            .setMtu(1500)
+            .addAddress("172.19.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("172.19.0.2")
+        // Family Shield, bypass (B): without an IPv6 route every IPv6 flow
+        // leaves through the physical network and never meets the shield.
+        // zeptun carries IPv6 natively (fake range fc00::/18, device address
+        // fdfe:dcba:9876::1/126 = its preset default, DNS on ::2), so the
+        // TUN takes ::/0 while the shield is on. Shield off: unchanged
+        // (IPv4-only TUN, exactly as before).
+        var ipv6Captured = !shieldPlan.active
+        if (shieldPlan.captureIpv6) {
+            try {
+                builder.addAddress("fdfe:dcba:9876::1", 126)
+                builder.addRoute("::", 0)
+                builder.addDnsServer("fdfe:dcba:9876::2")
+                ipv6Captured = true
+            } catch (e: Exception) {
+                // explicit, never silent: the shield status turns Degraded
+                // («ipv6-not-captured») — IPv6 traffic would bypass it.
+                Log.e(TAG, "Family Shield: IPv6 capture failed — IPv6 bypasses the shield", e)
+            }
+        }
+        // v4.41 (owner round 17, item 4) — per-app tunneling. The two
+        // Builder lists are mutually exclusive (mixing them throws), so:
+        //  * "allow": every VALID selected package joins the allow-list —
+        //    the app's own uid is then outside the list and implicitly
+        //    excluded from the TUN (loop prevention without an explicit
+        //    disallow, which the Builder would reject);
+        //  * "disallow": every valid selected package joins the
+        //    disallow-list, and the app itself is always appended to it;
+        //  * anything else ("all", a degenerate/empty allow-list): the
+        //    standing whole-device rule — only the app itself is
+        //    disallowed.
+        // Uninstalled/invisible packages throw NameNotFoundException per
+        // entry — recorded and skipped, never fatal to the tunnel.
+        var allowApplied = false
+        if (appMode == "allow" && apps.isNotEmpty()) {
+            for (pkg in apps) {
+                if (pkg == packageName) continue
+                try {
+                    builder.addAllowedApplication(pkg)
+                    allowApplied = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "addAllowedApplication($pkg) failed — uninstalled?", e)
+                }
+            }
+        } else if (appMode == "disallow") {
+            for (pkg in apps) {
+                if (pkg == packageName) continue
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (e: Exception) {
+                    Log.w(TAG, "addDisallowedApplication($pkg) failed — uninstalled?", e)
+                }
+            }
+        }
+        if (!allowApplied) {
+            try {
+                builder.addDisallowedApplication(packageName)
+            } catch (e: Exception) {
+                // Only possible for a missing package name — record and
+                // continue; zeptun's protect() callback is the second loop
+                // guard.
+                Log.w(TAG, "addDisallowedApplication failed", e)
+            }
+        }
+        val fd: ParcelFileDescriptor = builder.establish() ?: run {
+            Log.e(TAG, "Builder.establish() returned null (revoked or no permission)")
+            return abort("establish-failed")
+        }
+        descriptor = fd
+
+        // Must match ZeptunConfigToml.build on the Dart side (single source
+        // of truth: the zeptun config keys at the frozen pin). v4.31 — the
+        // `udp = false` line for TCP-only modes: zeptun then refuses
+        // every UDP flow at open and answers the device with ICMP
+        // port-unreachable (src/stack/udp.zig → icmp.sendUnreachable), so
+        // QUIC-happy apps fall back to TCP immediately instead of
+        // blackholing into the core's drop-everything UDP relay. The
+        // fake-IP DNS keeps working — zeptun answers it locally before
+        // any flow reaches the handler (src/stack/dns.zig).
+        //
+        // v4.31b — the VALUE is the document schema's bool `false`, NOT
+        // the enum tag "disabled": the config-document layer (zeptun
+        // config_json.zig) declares handler.socks5.udp as ?bool and maps
+        // false → .disabled; its TOML parser accepts ONLY the bare words
+        // true/false there. v4.31's `udp = "disabled"` (a quoted string)
+        // made zeptun_create_from_toml fail with ConfigError, so
+        // nativeStart returned rc≠0 and surfaced as «establish-failed»
+        // on every tcpOnly mode (owner round 8: psiphon/tor failed
+        // immediately; aether modes — no udp line — were fine).
+        //
+        // v4.38 — the strict-socks lines for the psiphon family (see
+        // EXTRA_SOCKS_STRICT): `pipeline = false` makes zeptun send the
+        // greeting and the request as separate writes and wait for each
+        // reply, `optimistic_data = false` keeps the client's payload off
+        // the request write — the fully sequential handshake goptlib
+        // accepts. Same ?bool value form as `udp`.
+        val toml = """
+            preset = "mobile"
+
+            [handler]
+            kind = "socks5"
+
+            [handler.socks5]
+            server = "127.0.0.1:$port"
+            ${if (tcpOnly) "udp = false" else ""}
+            ${if (socksStrict) "pipeline = false" else ""}
+            ${if (socksStrict) "optimistic_data = false" else ""}
+            ${com.zedvpn.app.shield.SocksAuth.tomlLines(gate?.credentials).replace("\n", "\n            ")}
+
+            [dns]
+            fake_ip = true
+            ${if (shieldPlan.hijackDns) "hijack = true" else ""}
+        """.trimIndent()
+
+        // v1.1.0 — hybrid routing: the policy is installed BEFORE zeptun
+        // starts, so the very first flow is already routed (no window in
+        // which rules are off). The route servers are fixed for the life of
+        // this tunnel; zeptun never sends a routed flow direct.
+        // Traffic Analytics: the meter starts BEFORE zeptun (the first flow
+        // is already observed). A single-tunnel protocol is started routed
+        // with NO route servers and no policy — every flow answers the
+        // default route, exactly where nativeStart sends it — only so the
+        // flow-open and meter callbacks run. Analytics off = the plain
+        // v1.0.2 start, no callbacks at all.
+        com.zedvpn.app.analytics.TrafficMeter.init(this)
+        com.zedvpn.app.routing.HybridRouter.attach(this)
+        val metered = com.zedvpn.app.analytics.TrafficMeter.enabled
+        if (metered) {
+            com.zedvpn.app.analytics.TrafficMeter.begin(
+                this, analyticsProfile, analyticsRoutes(routing), ::readCounter,
+            )
+            // Battery 2.4: the session belongs to this start from here on, so
+            // every resolution (cleanup, deferred stop, teardown) ends it once.
+            meteredLive = true
+            meteredProfile = analyticsProfile
+        }
+        if (routing != null) {
+            com.zedvpn.app.routing.HybridRouter.install(this, routing)
+            com.zedvpn.app.routing.HybridRouter.resetCounters()
+        }
+        // Battery 2.4: a stop that arrived before this point means the
+        // native start is never called (nothing native exists yet).
+        if (!engine.enterNative(token)) {
+            Log.i(TAG, "stop arrived before nativeStart; start abandoned")
+            return abort("stopped-during-start")
+        }
+        onNativeCall()
+        val rc = if (routing != null) {
+            Zeptun.nativeStartRouted(this, fd.fd, toml, routing.routeServers)
+        } else if (metered || shieldPlan.active) {
+            // Family Shield is a trigger for the routed start too: the flow
+            // callback carries the shield verdict and app restrictions even
+            // on a single-tunnel protocol (no route servers, no policy).
+            Zeptun.nativeStartRouted(this, fd.fd, toml, "")
+        } else {
+            Zeptun.nativeStart(this, fd.fd, toml)
+        }
+        if (rc != 0) {
+            // Native contract (zeptun_jni.c start_with): every error after
+            // create destroys the engine and NULLs context.tun; create never
+            // publishes a handle on error. The one exception is
+            // ALREADY_RUNNING (-7): an engine this lifecycle does not own
+            // exists -> fail closed (STOP_FAILED), only our own fd released.
+            Log.e(TAG, "zeptun nativeStart failed rc=$rc (port=$port)")
+            val failure = if (rc == ZEPTUN_ERR_ALREADY_RUNNING) {
+                com.zedvpn.app.analytics.EngineLifecycle.StartFailure.FOREIGN_ENGINE
+            } else {
+                com.zedvpn.app.analytics.EngineLifecycle.StartFailure.NO_ENGINE
+            }
+            engine.startFailed(token, failure, cleanup = { startCleanup() })
+            return "zeptun-start-failed:rc=$rc"
+        }
+        onNativeOk()
+        // Battery 2.4: the service state is published while the lifecycle is
+        // still STARTING (a racing stop is recorded, not run), and only then
+        // committed — so a stop either sees the whole published engine or is
+        // carried out by [EngineLifecycle.startSucceeded] below.
+        zeptunUp = true
+        socksTcpOnly = tcpOnly
+        socksStrictLive = socksStrict
+        liveAppsKey = "$appMode|${apps.sorted().joinToString(",")}"
+        liveRoutingKey = routingKey
+        liveShield = shieldPlan.active
+        liveGateKey = gateKey
+        com.zedvpn.app.shield.FamilyShield.anyTunnelUp = true
+        // Family Shield phase 2: the list updater fetches through this
+        // tunnel's SOCKS listener (the app's own uid is outside the VPN).
+        com.zedvpn.app.shield.ShieldLists.onTunnelUp(this, port)
+        var refused: String? = null
+        if (shieldPlan.active) {
+            // Family Shield phase 2: the engine must report the snapshot
+            // active before the tunnel counts as up — otherwise refuse
+            // (fail-closed, never an unfiltered "shielded" tunnel).
+            if (!com.zedvpn.app.shield.FamilyShield.engineHookInstalled()) {
+                Log.e(TAG, "Family Shield: engine hook not installed after start — refusing the tunnel")
+                liveShield = true
+                // recorded (STARTING); carried out by startSucceeded below
+                stopTunnel("shield-hook-missing")
+                refused = "shield-engine-hook-not-installed"
+            } else {
+                com.zedvpn.app.shield.FamilyShield.onTunnelUp(ipv6Captured)
+            }
+        }
+        if (refused == null) com.zedvpn.app.routing.HybridRouter.markLive(routing != null)
+        when (engine.startSucceeded(token)) {
+            com.zedvpn.app.analytics.EngineLifecycle.StartOutcome.RUNNING -> Unit
+            com.zedvpn.app.analytics.EngineLifecycle.StartOutcome.STOP_FAILED -> {
+                Log.e(TAG, "stop during start failed; engine STOP_FAILED", engine.lastStopError)
+                return refused ?: "engine-stop-failed"
+            }
+            else -> {
+                // a stop/revoke/destroy raced the start: it ran here, after
+                // the native start, exactly once; no "up" is published.
+                Log.i(TAG, "start resolved into the stop that raced it")
+                return refused ?: "stopped-during-start"
+            }
+        }
+        Log.i(
+            TAG,
+            "zeptun up on socks 127.0.0.1:$port udp=${if (tcpOnly) "disabled" else "enabled"} " +
+                "strict=${if (socksStrict) "sequential" else "pipelined"} " +
+                "apps=$liveAppsKey routing=${routingKey.ifEmpty { "off" }} " +
+                "loopback-gate=${if (gate != null) "armed" else "off"} " +
+                "(protect callback installed)",
+        )
+        EngineBridge.emit(upEvent(port))
+        // v1.0.1 — the home widget + the QS tile flip with the real thing:
+        // zeptun is serving the TUN now, so the surfaces say CONNECTED.
+        ZedVpnHomeWidget.pushNamed(this, ZedVpnHomeWidget.STATE_CONNECTED)
+        // Battery 2.4: a stop that overtook the publication (it began after
+        // the commit, before the two lines above) already pushed IDLE and its
+        // own event; restate the truth after ours. A stop that begins later
+        // pushes IDLE after this anyway (its STOPPING precedes its teardown).
+        if (!engine.isRunning(token)) {
+            EngineBridge.emit(downEvent("stopped-during-start"))
+            ZedVpnHomeWidget.pushNamed(this, ZedVpnHomeWidget.STATE_IDLE)
+        }
+        return null
+    }
+
+    /// Battery 2.4 — releases what an unresolved start created (meter
+    /// session, routed liveness, TUN fd), once; the engine never existed or
+    /// was already stopped. Mirrors the pre-2.4 rc-failure path.
+    private fun startCleanup() {
+        com.zedvpn.app.analytics.TrafficMeter.end()
+        meteredLive = false
+        com.zedvpn.app.routing.HybridRouter.markLive(false)
+        val fd = descriptor
+        runCatching { fd?.close() }
+        descriptor = null
+    }
+
+    /// nativeStop that also surfaces a failure (STOP_FAILED) to Dart as a
+    /// "down" with an explicit reason — never a silent healthy disconnect.
+    private fun nativeStopReporting(reason: String) {
+        try {
+            Zeptun.nativeStop()
+        } catch (t: Throwable) {
+            Log.e(TAG, "zeptun nativeStop failed ($reason); engine STOP_FAILED", t)
+            EngineBridge.emit(downEvent("engine-stop-failed:${describeChain(t)}"))
+            throw t
+        }
+    }
+
+    private fun stopTunnel(reason: String) {
+        // Battery 2.3/2.4: EVERY stop goes through the lifecycle, whatever
+        // zeptunUp says (a start in flight has zeptunUp=false but owns a TUN
+        // and maybe an engine). RUNNING: quiesce counter reads -> final
+        // snapshot -> nativeStop (stop + pthread_join: the engine thread
+        // delivers the open flows' last meter reports) -> teardown, once; a
+        // read outliving the wait defers the WHOLE rest to one stop thread.
+        // STARTING: recorded; the starting thread runs it after the native
+        // start resolves. The resources are read when the stop really runs:
+        // only a start reservation can change them, and none is granted
+        // before this stop's teardown has finished.
+        val r = engine.stop(
+            snapshot = {
+                if (meteredLive) com.zedvpn.app.analytics.TrafficMeter.snapshotCounters { i ->
+                    counterGate.finalRead { Zeptun.nativeCounter(i) }
+                }
+            },
+            snapshotUnavailable = {
+                Log.e(TAG, "final counter snapshot unavailable; stop deferred or raced a start ($reason)")
+                if (meteredLive) com.zedvpn.app.analytics.TrafficMeter.markSnapshotUnavailable()
+            },
+            nativeStop = { nativeStopReporting(reason) },
+            teardown = {
+                zeptunUp = false
+                teardown(reason, descriptor)
+            },
+        )
+        when (r) {
+            com.zedvpn.app.analytics.EngineLifecycle.StopResult.FAILED ->
+                // engine state unknown: nothing released, no new start
+                Log.e(TAG, "stop ($reason): engine STOP_FAILED", engine.lastStopError)
+            com.zedvpn.app.analytics.EngineLifecycle.StopResult.NOT_RUNNING -> {
+                // no engine and no start in flight: plain cleanup
+                zeptunUp = false
+                teardown(reason, descriptor)
+            }
+            com.zedvpn.app.analytics.EngineLifecycle.StopResult.AFTER_START ->
+                Log.i(TAG, "stop ($reason) during start: runs once the native start resolves")
+            com.zedvpn.app.analytics.EngineLifecycle.StopResult.JOINED ->
+                Log.i(TAG, "stop ($reason) joined: engine ${engine.state()}")
+            else -> Unit // DONE (torn down) / PENDING (stop thread owns it)
+        }
+    }
+
+    /// Everything after the engine is gone; runs once per stop.
+    private fun teardown(reason: String, fdAtStop: ParcelFileDescriptor?) {
+        // after nativeStop: its shutdown delivered the open flows' last
+        // meter reports; now the final flush + session end.
+        if (meteredLive) com.zedvpn.app.analytics.TrafficMeter.end()
+        meteredLive = false
+        liveRoutingKey = ""
+        com.zedvpn.app.shield.FamilyShield.anyTunnelUp = false
+        com.zedvpn.app.shield.ShieldLists.onTunnelDown()
+        if (liveShield) com.zedvpn.app.shield.FamilyShield.onTunnelDown(reason)
+        liveShield = false
+        com.zedvpn.app.routing.HybridRouter.markLive(false)
+        runCatching { fdAtStop?.close() }
+        if (descriptor === fdAtStop) descriptor = null
+        Log.i(TAG, "tunnel down ($reason)")
+        // v1.0.1 — every teardown road (user stop, revoke, destroy, refused
+        // straggler start) runs through here: the surfaces say IDLE. A
+        // mode-switch restart overwrites this with CONNECTED at its own up.
+        ZedVpnHomeWidget.pushNamed(this, ZedVpnHomeWidget.STATE_IDLE)
+    }
+
+    /// The user (or the system) revoked the VPN — never keep zeptun running
+    /// on a dead descriptor. Battery 2.4: VpnService delivers this on a
+    /// BINDER thread (VpnService.Callback.onTransact), so it can race a start
+    /// running on the main thread; the lifecycle records the stop during
+    /// STARTING and the starting thread carries it out after nativeStart.
+    override fun onRevoke() {
+        stopTunnel("revoked")
+        EngineBridge.emit(
+            mapOf("event" to "revoked", "session" to sessionId),
+        )
+        stopSelf()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopTunnel("destroy")
+        EngineBridge.emit(downEvent("destroy"))
+        instance = null
+        // v2.1.0 — the tile/widget go IDLE the moment the service dies.
+        runCatching { ZedVpnWidgetProvider.pushUpdate(this) }
+        super.onDestroy()
+    }
+
+    private fun readCounter(index: Int): Long =
+        counterGate.read { Zeptun.nativeCounter(index) }
+
+    private fun startForegroundCompat() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.vpn_channel_name),
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        // v4.41 (round 17, item 12) — the «قطع اتصال» action rides the
+        // notification (the store runs the full user disconnect), and the
+        // small icon is the brand A-mark alpha mask (the launcher mipmap
+        // rendered as a grey blob in the status bar).
+        val disconnectIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ZedVpnVpnService::class.java)
+                .setAction(ACTION_DISCONNECT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_zedvpn)
+            .setContentTitle(getString(R.string.vpn_notification_title))
+            .setContentText(getString(R.string.vpn_notification_text))
+            .setOngoing(true)
+            .setContentIntent(contentIntent)
+            .addAction(
+                0,
+                getString(R.string.vpn_notification_disconnect),
+                disconnectIntent,
+            )
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // specialUse + PROPERTY_SPECIAL_USE_FGS_SUBTYPE=vpn-tunnel in the
+            // manifest (the only honest type for a VpnService FGS on 14+).
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+}
