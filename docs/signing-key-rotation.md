@@ -114,3 +114,27 @@ by the owner after the new-key release is out:
   fingerprint and a security notice; treat every APK signed after the leak date as untrusted.
 * **Secret deleted / corrupted in GitHub**: restore it from the offline backup (§5), re-run CI.
 * **CI prints an unexpected signer fingerprint**: do not publish; compare with the backup's fingerprint.
+
+---
+
+## 8. Rotation #2 — fresh key for the Z5GIT/zedvpn repository (2026-12-14)
+
+The `zedvpn` repository was created on 2026-12-14 from the v1.0.5 source
+bundle, with no access to the four secrets of `Z5GIT/zvpn`. A new permanent
+release key was generated for it:
+
+| | |
+|---|---|
+| Alias / DN | `zedvpn-release-2026` / `CN=Zed VPN Release 2026, O=Z5GIT` |
+| Type | PKCS12, RSA 4096, SHA384withRSA, validity 10,950 days |
+| **Cert SHA-256** | `63:5B:71:80:33:38:4B:72:28:5A:86:82:8B:B3:0F:3F:C0:7C:CE:44:6C:ED:DA:B5:4E:4A:C7:AD:2E:62:78:F1` |
+| Secrets | `ZEDVPN_KEYSTORE_B64`, `ZEDVPN_KEYSTORE_PASSWORD`, `ZEDVPN_KEY_ALIAS`, `ZEDVPN_KEY_PASSWORD` on `Z5GIT/zedvpn` |
+
+The pin is updated in `lib/updater/signing_pin.dart`,
+`android/app/src/main/kotlin/com/zedvpn/app/update/UpdateChannel.kt` and
+`RELEASE_CERT_SHA256` in `.github/workflows/android-release-arm64.yml`.
+
+Because this is a clean break, an install signed by the `zvpn` key (or the
+old compromised key) cannot be updated in place with a `zedvpn` build; users
+must export settings, uninstall and reinstall. Back the new keystore up as in
+§5 — losing it ends update continuity for this repository.

@@ -43,7 +43,7 @@ object UpdateChannel {
      * asserts both copies equal the release document.
      */
     const val PINNED_SIGNER_SHA256 =
-        "2E:69:DC:89:A5:35:93:F5:F4:83:B8:75:79:A6:17:2D:56:34:0D:FB:18:D4:76:E6:89:A5:34:8A:C0:AD:A7:07"
+        "63:5B:71:80:33:38:4B:72:28:5A:86:82:8B:B3:0F:3F:C0:7C:CE:44:6C:ED:DA:B5:4E:4A:C7:AD:2E:62:78:F1"
 
     private const val APK_MIME = "application/vnd.android.package-archive"
     private val worker = Executors.newSingleThreadExecutor()
