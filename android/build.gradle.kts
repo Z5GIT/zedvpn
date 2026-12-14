@@ -1,5 +1,7 @@
 allprojects {
     repositories {
+        // Maven Central 429 resilience — see android/settings.gradle.kts.
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         google()
         mavenCentral()
     }

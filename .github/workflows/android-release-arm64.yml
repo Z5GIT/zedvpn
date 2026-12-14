@@ -271,46 +271,6 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
 
-      # Maven Central rate-limits shared runner IPs with HTTP 429 (observed
-      # 2026-12-14: kotlin-gradle-plugins-bom:2.2.20). Route every Gradle
-      # repository lookup through Google's official Maven Central mirror
-      # first; originals stay as fallbacks. The SDK/AGP artifacts still come
-      # from dl.google.com via google().
-      - name: Gradle Maven Central mirror (429 resilience)
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/central-mirror.gradle" <<'EOF'
-          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          beforeSettings { settings ->
-              settings.pluginManagement.repositories {
-                  maven { url = mirror }
-                  gradlePluginPortal()
-                  google()
-                  mavenCentral()
-              }
-              settings.dependencyResolutionManagement.repositories {
-                  maven { url = mirror }
-                  google()
-                  mavenCentral()
-              }
-          }
-          allprojects {
-              buildscript {
-                  repositories {
-                      maven { url = mirror }
-                      google()
-                      mavenCentral()
-                  }
-              }
-              repositories {
-                  maven { url = mirror }
-                  google()
-                  mavenCentral()
-              }
-          }
-          EOF
-
       - name: Download native artifact (arm64-v8a)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
