@@ -32,7 +32,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PT_PATCH="$SCRIPT_DIR/pt-build-pin.patch"
 # The pin the employer accepted for the PATCHED pt-build.sh content (LF).
-PT_PATCHED_SHA256="a0644b5068ec9bfb93d954ff61480864064760a77b84653e0184eb7e95faff83"
+PT_PATCHED_SHA256="f8f9da0e3742c91476735ca9564d2ab097d99f79c1326971a4b7bba947291f19"
 # v4.36e: the pristine pt-build.sh @ AETHER d58f9d56 — the exact derivation
 # base of pt-build-pin.patch. The desktop legs verify the clone against this
 # pin before installing the vendored patched copy (fail-closed on drift).
