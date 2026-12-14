@@ -271,6 +271,27 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
 
+      # repo.maven.apache.org rate-limits shared runner IPs (HTTP 429,
+      # observed 2026-12-14). The Flutter SDK's included build (:gradle)
+      # resolves kotlin-dsl from its OWN pluginManagement repositories, so
+      # the app-level mirror is not enough. This init script only prepends
+      # the mirror to pluginManagement for every settings evaluation
+      # (including included builds) and deliberately adds NO project
+      # repositories, which would violate the included build's
+      # PREFER_SETTINGS mode.
+      - name: Gradle plugin mirror for included builds (429 resilience)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/central-mirror.gradle" <<'EOF'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = mirror }
+              }
+          }
+          EOF
+
       - name: Download native artifact (arm64-v8a)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
