@@ -95,7 +95,7 @@ PT_PATCH="$SCRIPT_DIR/pt-build-pin.patch"
 #         official Go-client (GOSUMDB) signed-record verification + zip
 #         identity check on the proxy path (employer review of v4.1, item 2).
 #         Pin fc105a03c0e0 unchanged (N8).
-PT_PATCHED_SHA256="a0644b5068ec9bfb93d954ff61480864064760a77b84653e0184eb7e95faff83"
+PT_PATCHED_SHA256="f8f9da0e3742c91476735ca9564d2ab097d99f79c1326971a4b7bba947291f19"
 
 ABI=""; RUST_TARGET=""; GOARCH=""; GOARM=""; API_LEVEL=""; SRC_CACHE=""; OUT=""
 while [ $# -gt 0 ]; do
