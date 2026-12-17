@@ -607,6 +607,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       connected: connected,
                       style: style,
                       sparking: walking,
+                      noirTheme: store.surfaceTheme == SurfaceTheme.noir,
                     ),
                   ),
                 )

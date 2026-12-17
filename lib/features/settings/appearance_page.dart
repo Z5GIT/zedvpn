@@ -93,6 +93,7 @@ class AppearanceSettingsPage extends StatelessWidget {
                 options: [
                   (SurfaceTheme.classic, strings.surfaceThemeClassic),
                   (SurfaceTheme.glass, strings.surfaceThemeGlass),
+                  (SurfaceTheme.noir, strings.surfaceThemeNoir),
                 ],
                 selected: store.surfaceTheme,
                 onSelect: store.setSurfaceTheme,

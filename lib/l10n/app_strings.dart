@@ -396,6 +396,7 @@ class AppStrings {
   String get secSurfaceTheme => _v['secSurfaceTheme']!;
   String get surfaceThemeClassic => _v['surfaceThemeClassic']!;
   String get surfaceThemeGlass => _v['surfaceThemeGlass']!;
+  String get surfaceThemeNoir => _v['surfaceThemeNoir']!;
   String get glassRefraction => _v['glassRefraction']!;
   String get glassAnimations => _v['glassAnimations']!;
   String get glassAnimationsDesc => _v['glassAnimationsDesc']!;
@@ -974,6 +975,7 @@ class AppStrings {
       'secSurfaceTheme': 'ظاهر و تم',
       'surfaceThemeClassic': 'پیش‌فرض',
       'surfaceThemeGlass': 'شیشه‌ای',
+      'surfaceThemeNoir': 'Noir',
       'glassRefraction': 'شدت شکست نور',
       'glassAnimations': 'انیمیشن شیشه‌ای',
       'glassAnimationsDesc': 'حرکت و گذار نرم جلوه‌های شیشه‌ای',
@@ -1397,6 +1399,7 @@ class AppStrings {
       'secSurfaceTheme': 'Appearance & theme',
       'surfaceThemeClassic': 'Default',
       'surfaceThemeGlass': 'Glass',
+      'surfaceThemeNoir': 'Noir',
       'glassRefraction': 'Refraction strength',
       'glassAnimations': 'Glass animations',
       'glassAnimationsDesc': 'Animate transitions of glass surfaces',
@@ -1816,6 +1819,7 @@ class AppStrings {
       'secSurfaceTheme': 'Внешний вид и тема',
       'surfaceThemeClassic': 'По умолчанию',
       'surfaceThemeGlass': 'Стекло',
+      'surfaceThemeNoir': 'Noir',
       'glassRefraction': 'Сила преломления',
       'glassAnimations': 'Анимация стекла',
       'glassAnimationsDesc': 'Плавные переходы стеклянных поверхностей',
@@ -2235,6 +2239,7 @@ class AppStrings {
       'secSurfaceTheme': '外观与主题',
       'surfaceThemeClassic': '默认',
       'surfaceThemeGlass': '玻璃',
+      'surfaceThemeNoir': 'Noir',
       'glassRefraction': '折射强度',
       'glassAnimations': '玻璃动画',
       'glassAnimationsDesc': '玻璃表面的平滑过渡动画',
@@ -2664,6 +2669,7 @@ class AppStrings {
       'secSurfaceTheme': 'Daşky görnüş we tema',
       'surfaceThemeClassic': 'Deslapky',
       'surfaceThemeGlass': 'Aýna',
+      'surfaceThemeNoir': 'Noir',
       'glassRefraction': 'Döwülme güýji',
       'glassAnimations': 'Aýna animasiýasy',
       'glassAnimationsDesc': 'Aýna ýüzleriniň ýumşak geçişleri',

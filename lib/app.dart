@@ -72,6 +72,7 @@ class _ZedVpnAppState extends State<ZedVpnApp>
   /// The mode the clock is currently aimed at (the last one the store
   /// handed us) — a store notification that does not move it is ignored.
   AethThemeMode? _clockTarget;
+  SurfaceTheme? _lastSurfaceTheme;
 
   /// v4.40 — the AUTO schedule tick (owner round 15: «از ساعت 6 صبح تا 6
   /// عصر حالت بایت لایت مود باشه و از ساعت 6 عصر تا 6 صبح فردا هم نایت
@@ -110,6 +111,7 @@ class _ZedVpnAppState extends State<ZedVpnApp>
     _themeClock.addListener(() => _applyPalette(_themeClock.value));
     widget.store.addListener(_onStoreChanged);
     _clockTarget = widget.store.themeMode;
+    _lastSurfaceTheme = widget.store.surfaceTheme;
     _armAutoThemeTick();
     // v1.0.1 — the phone surfaces' quick-connect ask (home-screen widget
     // «اتصال» button / QS tile): the launch intent parked it on the
@@ -232,9 +234,15 @@ class _ZedVpnAppState extends State<ZedVpnApp>
 
   void _onStoreChanged() {
     final target = widget.store.themeMode;
+    final surfaceChanged = _lastSurfaceTheme != widget.store.surfaceTheme;
+    if (surfaceChanged) _lastSurfaceTheme = widget.store.surfaceTheme;
     // v4.40 — a pick change re-arms the AUTO schedule timer.
     _armAutoThemeTick();
     _onAccentChanged();
+    if (surfaceChanged) {
+      _applyPalette(_themeClock.value);
+      if (mounted) setState(() {});
+    }
     if (target == _clockTarget) return;
     _clockTarget = target;
     // The master animation kill-switch collapses the cross-fade to a jump
@@ -316,11 +324,21 @@ class _ZedVpnAppState extends State<ZedVpnApp>
   void _applyPalette(double t) {
     final before = AethThemeSync.palette;
     final wasLight = AethThemeSync.light;
-    AethThemeSync.palette =
-        AethPal.lerp(_nightPal, _lightPal, Curves.easeInOut.transform(t));
-    // v4.40 — the binary light-ness the protocol-icon variants read: the
-    // clock's midpoint is the same moment the colors cross.
-    AethThemeSync.light = t > 0.5;
+    final noir = widget.store.surfaceTheme == SurfaceTheme.noir;
+    if (noir) {
+      AethThemeSync.palette = AethPal.noir;
+      AethThemeSync.accent = AethPal.noirAccent;
+      AethThemeSync.light = false;
+    } else {
+      AethThemeSync.palette =
+          AethPal.lerp(_nightPal, _lightPal, Curves.easeInOut.transform(t));
+      AethThemeSync.light = t > 0.5;
+      AethThemeSync.accent = AccentTones.lerp(
+        _accentFrom,
+        _accentTo,
+        Curves.easeInOut.transform(_accentClock.value),
+      );
+    }
     // Round 25 (item 8): tell every mounted route (AethPaletteRebuildScope).
     if (before.bgScreen != AethThemeSync.palette.bgScreen ||
         before.accent != AethThemeSync.palette.accent ||
@@ -365,7 +383,7 @@ class _ZedVpnAppState extends State<ZedVpnApp>
               glassBend: 2.5 * refraction,
               glassDispersion: 1.2 * refraction,
               fill: AethThemeSync.palette.accent,
-              quality: GlassQuality.auto,
+              quality: GlassQuality.medium,
             );
             return GlassTheme(
               data: glassTheme,
@@ -433,7 +451,9 @@ class _ZedVpnAppState extends State<ZedVpnApp>
     // so stock Material widgets (progress indicators, text selection,
     // dialogs, focus rings) wear the same accent and surfaces as the
     // custom design system.
-    final light = _themeClock.value > 0.5;
+    final light = widget.store.surfaceTheme == SurfaceTheme.noir
+        ? false
+        : _themeClock.value > 0.5;
     final p = AethThemeSync.palette;
     final scheme = ColorScheme(
       brightness: light ? Brightness.light : Brightness.dark,

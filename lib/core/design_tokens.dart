@@ -597,7 +597,7 @@ abstract final class AethGeometry {
   /// Top-bar icon tile (owner CSS Rectangle 9): 50×50; v5 («نمای 2»): the
   /// glyph ink measures ≈28–30 on the committed frames → glyph ≈32.
   static const double topTileSize = 48;
-  static const double topTileIcon = 26;
+  static const double topTileIcon = 32;
   static const double topTileRadius = 15;
 
   /// Brand mark behind the wordmark (آیکون اپ/2.svg) — measured on the

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:glisse_flutter/glisse_flutter.dart';
 
 import 'app.dart';
 import 'connection/connection_state.dart';
@@ -40,6 +41,9 @@ Future<void> main() async {
   // platform adapter registers the zedvpn/engine MethodChannel handler right
   // away — the binding must exist before that (M2).
   WidgetsFlutterBinding.ensureInitialized();
+  // Compile and warm Glisse before the first glass surface is shown.
+  // Failures are reported by the package and fall back to frosted glass.
+  final glassPrecache = GlassShaders.precache();
 
   // UI polish 12-11 r2 — decode the splash's app icon up front (in
   // parallel with the settings restore below) so the FIRST Flutter frame
@@ -120,5 +124,6 @@ Future<void> main() async {
   unawaited(_takeQuickConnectAsk(store));
 
   await splashIcon;
+  await glassPrecache;
   runApp(ZedVpnApp(store: store));
 }

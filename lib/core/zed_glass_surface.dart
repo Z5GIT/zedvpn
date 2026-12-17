@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:glisse_flutter/glisse_flutter.dart';
 
-/// Applies Glisse only to explicitly selected UI surfaces.
-/// It has no connection to VPN state, engines, protocols or platform services.
+/// Glisse treatment for a small, explicit set of interactive surfaces.
+/// The child's fill must be transparent while enabled; an opaque child would
+/// paint over the lens and make refraction appear not to work.
 class ZedGlassSurface extends StatelessWidget {
   const ZedGlassSurface({
     super.key,
@@ -21,42 +22,36 @@ class ZedGlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!enabled) return child;
+
     final strength = refraction.clamp(0, 100) / 100.0;
-    final Widget surface;
-    if (!enabled) {
-      surface = KeyedSubtree(
-        key: const ValueKey('zed-classic-surface'),
-        child: child,
-      );
-    } else {
-      Widget buildGlass(double amount) => Glass(
-        key: const ValueKey('zed-glass-surface'),
-        borderRadius: radius,
-        // Both controls map to the Glisse lens parameters. At 0%, the
-        // surface keeps its frost/tint but has no colour split or bending.
-        bend: 2.5 * amount,
-        dispersion: 1.2 * amount,
-        blur: 3.0,
-        tint: const Color(0x1A2677FF),
-        child: child,
-      );
+    final motionAllowed =
+        animate && !(MediaQuery.maybeDisableAnimationsOf(context) ?? false);
 
-      surface = animate
-          ? TweenAnimationBuilder<double>(
-              key: const ValueKey('zed-glass-animated-surface'),
-              tween: Tween<double>(begin: 0, end: strength),
-              duration: const Duration(milliseconds: 260),
-              curve: Curves.easeOutCubic,
-              builder: (context, amount, _) => buildGlass(amount),
-            )
-          : buildGlass(strength);
-    }
+    Widget glassAt(double amount) => Glass(
+          borderRadius: radius,
+          // 0% leaves a restrained frost; 100% reaches Glisse's full lens.
+          bend: 2.5 * amount.clamp(0.0, 1.0),
+          dispersion: 1.2 * amount.clamp(0.0, 1.0),
+          blur: 2.8,
+          saturation: 1.35,
+          tint: const Color(0x1E6EA8FF),
+          rimShine: 0.38,
+          shadow: true,
+          mode: GlassMode.auto,
+          child: child,
+        );
 
-    return AnimatedSwitcher(
-      duration: animate ? const Duration(milliseconds: 220) : Duration.zero,
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      child: surface,
+    if (!motionAllowed) return glassAt(strength);
+
+    // Animate the lens itself, not the whole button/card: the refraction
+    // grows from 0 to the selected percentage and smoothly retargets when
+    // the slider changes. No geometry or hit-target scaling is involved.
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0, end: strength),
+      duration: const Duration(milliseconds: 340),
+      curve: Curves.easeOutCubic,
+      builder: (context, amount, _) => glassAt(amount),
     );
   }
 }

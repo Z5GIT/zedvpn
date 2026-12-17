@@ -199,7 +199,7 @@ void main() {
       expect(r.updateAvailable, isFalse, reason: 'equal version → up to date');
     });
 
-    test('this branch: app_meta build == pubspec (1.0.6+8: versionCode 2008 > 1.0.5 = 2006)', () {
+    test('this branch: app_meta build == pubspec (1.0.7+9: versionCode 2009 > 1.0.6 = 2008)', () {
       final line = File('pubspec.yaml').readAsLinesSync().firstWhere((l) => l.startsWith('version:'));
       expect(line.split(':').last.trim(), '$appVersion+$appBuildNumber');
       expect(2000 + appBuildNumber, greaterThan(2006));

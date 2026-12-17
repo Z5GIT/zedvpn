@@ -21,6 +21,7 @@ class HeroLogo extends StatelessWidget {
     required this.connected,
     required this.style,
     this.sparking = false,
+    this.noirTheme = false,
   });
 
   final bool connected;
@@ -30,15 +31,16 @@ class HeroLogo extends StatelessWidget {
   /// the spark-march runs while true. [HomeScreen] derives it from the REAL
   /// [VpnState] — nothing here fakes a walk.
   final bool sparking;
+  final bool noirTheme;
 
   @override
   Widget build(BuildContext context) {
     final s = MediaQuery.sizeOf(context).width / AethGeometry.refWidth;
     final size = AethGeometry.heroSize * s;
     final duration = motionDuration(style, MotionDurations.state);
-    final asset = (connected || sparking)
-        ? AppAssets.zedMarkBlue
-        : AppAssets.zedMarkGray;
+    final asset = noirTheme || !(connected || sparking)
+        ? AppAssets.zedMarkGray
+        : AppAssets.zedMarkBlue;
 
     // The Zed mark stays upright so its folded-Z silhouette remains legible.
     // The existing Spark Loader is retained only while the real engine is

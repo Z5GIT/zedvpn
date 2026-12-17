@@ -34,7 +34,7 @@ import 'transport_modes.dart';
 enum HomeLook { one, two }
 
 /// Optional UI-only surface treatment. Does not affect VPN engines.
-enum SurfaceTheme { classic, glass }
+enum SurfaceTheme { classic, glass, noir }
 
 /// Owner round 25 (item 7) — the protocol picker's layout: [tiles] is the
 /// standing 2-column compact tile grid (default); [gallery] the

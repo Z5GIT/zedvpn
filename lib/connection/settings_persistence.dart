@@ -255,9 +255,11 @@ class SettingsPersistence {
       }
       // Zed surface theme — validated, presentation-only preferences.
       final surfaceTheme = prefs.get(SettingsKeys.surfaceTheme);
-      store.surfaceTheme = surfaceTheme == SurfaceTheme.glass.name
-          ? SurfaceTheme.glass
-          : SurfaceTheme.classic;
+      store.surfaceTheme = switch (surfaceTheme) {
+        'glass' => SurfaceTheme.glass,
+        'noir' => SurfaceTheme.noir,
+        _ => SurfaceTheme.classic,
+      };
       final refraction = prefs.get(SettingsKeys.glassRefraction);
       if (refraction is int) store.glassRefraction = refraction.clamp(0, 100).toInt();
       final glassMotion = prefs.get(SettingsKeys.glassAnimations);

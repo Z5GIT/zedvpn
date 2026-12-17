@@ -3,6 +3,8 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:zedvpn/core/app_theme.dart';
+import 'package:zedvpn/core/zed_glass_surface.dart';
 import 'package:zedvpn/connection/connection_store.dart';
 import 'package:zedvpn/connection/engine.dart';
 import 'package:zedvpn/connection/settings_persistence.dart';
@@ -31,6 +33,25 @@ void main() {
     expect(store.glassRefraction, 100);
   });
 
+  test('Noir palette stays monochrome with a restrained warm accent', () {
+    expect(AethPal.noir.bgScreen, const Color(0xFF090909));
+    expect(AethPal.noir.cardDark, const Color(0xFF151515));
+    expect(AethPal.noir.textPrimary, const Color(0xFFF0F0F0));
+    expect(AethPal.noir.accent, const Color(0xFFC9A84C));
+  });
+
+  test('Noir surface preference persists and restores', () async {
+    final store = _newStore();
+    store.setSurfaceTheme(SurfaceTheme.noir);
+
+    final persistence = SettingsPersistence();
+    await persistence.save(store);
+
+    final restored = _newStore();
+    await persistence.restore(restored);
+    expect(restored.surfaceTheme, SurfaceTheme.noir);
+  });
+
   test('glass preferences persist and restore independently', () async {
     final store = _newStore();
     store.setSurfaceTheme(SurfaceTheme.glass);
@@ -51,6 +72,35 @@ void main() {
     // the same default as a fresh install.
     restored.resetToDefaults();
     expect(restored.surfaceTheme, SurfaceTheme.classic);
+  });
+
+  testWidgets('Glisse surface builds without an opaque child covering it',
+      (tester) async {
+    tester.view.physicalSize = const Size(402 * 3, 874 * 3);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          backgroundColor: Color(0xFF0A101D),
+          body: Center(
+            child: ZedGlassSurface(
+              enabled: true,
+              refraction: 60,
+              animate: false,
+              child: SizedBox(
+                width: 120,
+                height: 48,
+                child: Center(child: Text('Glass surface')),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('refraction and glass-motion controls appear only in glass mode',

@@ -337,6 +337,14 @@ class AethPal {
   /// Hairline separators / card borders.
   final Color hairline;
 
+  /// Noir's restrained warm-metal accent. The rest of the palette stays monochrome.
+  static const AccentTones noirAccent = AccentTones(
+    primary: Color(0xFFC9A84C),
+    light: Color(0xFFE0C06F),
+    deep: Color(0xFF8C6D28),
+    pale: Color(0xFFF0E1B6),
+  );
+
   /// The NIGHT palette for [tones] — the blue-identity redesign: a deep
   /// navy / blue-black family instead of pure black or the old evergreen
   /// slate. Surface ladder (darkest → lightest): inset #0E1526 · page
@@ -398,6 +406,64 @@ class AethPal {
       accentInk: tones.light,
       surfaceFloating: const Color(0xFF18233A),
       hairline: const Color(0xFF223050),
+    );
+  }
+
+  /// Noir: near-black surfaces, silver text, thin graphite edges and a restrained gold accent.
+  /// It keeps the app's existing layouts and semantic connection colours.
+  static AethPal noirFor([AccentTones tones = noirAccent]) {
+    return AethPal(
+      bgScreen: const Color(0xFF090909),
+      cardDark: const Color(0xFF151515),
+      topTile: const Color(0xFF1E1E1E),
+      connectBaseIdle: const Color(0x22FFFFFF),
+      connectBaseLiveTop: tones.light.withValues(alpha: 0.08),
+      connectBaseLiveBottom: tones.primary.withValues(alpha: 0.08),
+      flagRing: const Color(0xFF292929),
+      patternInk: const Color(0xFFE0E0E0),
+      textPrimary: const Color(0xFFF0F0F0),
+      textSecondary: const Color(0xFFA3A3A3),
+      statLabel: const Color(0xFFE3E3E3),
+      onPillConnected: tones.onAccent,
+      onPillDisconnected: const Color(0xFFECECEC),
+      statDownBg: const Color(0xFF242424),
+      statUpBg: const Color(0xFF262626),
+      statUpBorder: const Color(0xFF444444),
+      cardIconBg: const Color(0xFF242424),
+      sheetSubtile: const Color(0xFF202020),
+      sheetDescCard: const Color(0xFF101010),
+      protoSheetChip: const Color(0xFF171717),
+      protoSheetBg: const Color(0xFF090909),
+      speedTrack: const Color(0xFF242424),
+      speedTrackLive: Color.lerp(const Color(0xFF151515), tones.primary, 0.28)!,
+      speedCoreRest: const Color(0xFF101010),
+      speedIdleLayer: const Color(0xFF0A0A0A),
+      homeIdleLayer: const Color(0xFF242424),
+      homeIdleCore: const Color(0xFF303030),
+      panelShadowInk: const Color(0x66000000),
+      speedIconDown: const Color(0xFFC5C5C5),
+      speedIconUp: const Color(0xFFC5C5C5),
+      speedTileJitter: const Color(0xFF282828),
+      speedIconJitter: const Color(0xFFAAAAAA),
+      speedTilePing: const Color(0xFF332C1D),
+      speedIconPing: const Color(0xFFC9A84C),
+      stepDim: const Color(0xFF202020),
+      obCtaBg: const Color(0xFF171717),
+      tileShadow: const Color(0x55000000),
+      accent: tones.primary,
+      accentLight: tones.light,
+      accentDeep: tones.deep,
+      accentContainer: const Color(0xFF302817),
+      accentBorder: tones.light.withValues(alpha: 0.48),
+      accentGlow: tones.primary.withValues(alpha: 0.24),
+      onAccent: tones.onAccent,
+      accentGradFrom: tones.gradientFrom,
+      accentGradTo: tones.gradientTo,
+      accentDisabled: tones.disabled,
+      accentArt: tones.light,
+      accentInk: tones.light,
+      surfaceFloating: const Color(0xFF1A1A1A),
+      hairline: const Color(0xFF303030),
     );
   }
 
@@ -475,6 +541,9 @@ class AethPal {
 
   /// The standing light palette with the brand-default (blue) accent.
   static final AethPal light = lightFor(AccentTones.blue);
+
+  /// The standing Noir palette with its restrained warm-metal accent.
+  static final AethPal noir = noirFor();
 
   /// Field-for-field interpolation (the animation's per-frame work).
   static AethPal lerp(AethPal a, AethPal b, double t) => AethPal(

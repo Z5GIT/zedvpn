@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_assets.dart';
 import '../../core/design_tokens.dart';
+import '../../core/app_theme.dart';
 
 class AethBrandLockup extends StatelessWidget {
   const AethBrandLockup({super.key});
@@ -20,7 +21,9 @@ class AethBrandLockup extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Image.asset(
-            AppAssets.zedMarkBlue,
+            AethThemeSync.palette.accent == AethPal.noirAccent.primary
+                ? AppAssets.zedMarkGray
+                : AppAssets.zedMarkBlue,
             width: 31 * s,
             height: 31 * s,
             fit: BoxFit.contain,
