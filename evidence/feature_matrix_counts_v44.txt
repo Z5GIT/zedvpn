@@ -1,4 +1,4 @@
-=== Zed VPN v4.4 — Master Feature Matrix counts (machine-generated, corrected rule) ===
+=== AETHONE v4.4 — Master Feature Matrix counts (machine-generated, corrected rule) ===
 
 FIXED RULE (v4.4): a data row is a table row that is not a separator row and NOT
 immediately followed by a |---| separator (header rows excluded). The v4.3 counter
@@ -13,7 +13,7 @@ Matrix rows per section (data rows | header rows):
    15 data | 1 header  6. Connection & traffic surface — pinned source
     7 data | 1 header  7. TLS / ECH / fingerprint & Zero Trust surface — pinned source
     4 data | 1 header  8. SMART AUTO — registered requirement (correction item 7)
-   25 data | 1 header  9. Zed VPN app surface (Phase-1 analysis report v2) — UI-frozen groups (correction item 8)
+   25 data | 1 header  9. AETHONE app surface (Phase-1 analysis report v2) — UI-frozen groups (correction item 8)
     8 data | 1 header  10. Native build, CI and verification infrastructure (unchanged from v4.2)
     0 data | 0 header  11. Platforms
     0 data | 0 header  12. Freeze confirmation (applies to every row above)

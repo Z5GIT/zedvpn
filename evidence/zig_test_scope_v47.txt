@@ -1,4 +1,4 @@
-=== Zed VPN v4.7 — zig-test job: scope, upstream fidelity, and pre-push sandbox validation ===
+=== AETHONE v4.7 — zig-test job: scope, upstream fidelity, and pre-push sandbox validation ===
 
 Prepared: 2026-11-02 (analysis sandbox, BEFORE the first CI execution)
 Status of the zig-test job at the time of writing: DELIVERED, NOT YET RUN IN CI.
@@ -20,7 +20,7 @@ steps, in order:
   6. zig build test-netns
   7. zig build test-integration -Doptimize=ReleaseSafe
 
-Zed VPN deviations (all recorded, none silent):
+AETHONE deviations (all recorded, none silent):
   * Runs on ubuntu-latest (workflow-internal consistency; ubuntu-latest is
     24.04 today — upstream pins 24.04 explicitly).
   * Zeptun is materialized at the frozen ZEPTUN_SHA (clone_pin semantics with
@@ -82,7 +82,7 @@ The zig-test job produces HOST + NAMESPACE CI evidence only:
   - NOT Android execution of zeptun (the shipped libzeptun.so keeps being
     built by native-build and inspected by elf-inspect; runtime-smoke's
     on-device coverage is x86_64 exec of the produced binaries only)
-  - NOT a device test, NOT an Zed VPN tunnel test, NOT a battery/memory/UDP
+  - NOT a device test, NOT an AETHONE tunnel test, NOT a battery/memory/UDP
     device metric
   - The mobile preset is tested as HOST code compiled with the mobile feature
     set — not on an Android device.

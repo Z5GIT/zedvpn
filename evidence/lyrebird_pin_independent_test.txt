@@ -1,4 +1,4 @@
-Zed VPN — independent Lyrebird pin test (bundle v4, employer fix #3)
+AETHONE — independent Lyrebird pin test (bundle v4, employer fix #3)
 Date: 2026-10-31T14:55:18Z
 Pin under test: fc105a03c0e0 (12-hex prefix inside Aether's frozen pt-build.sh @ d58f9d56)
 Frozen pseudo-version in pt-build.sh: v0.0.0-20260312101154-fc105a03c0e0

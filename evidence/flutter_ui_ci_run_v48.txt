@@ -1,4 +1,4 @@
-=== Zed VPN v4.8 — flutter-ui FIRST GREEN RUN evidence (real execution) ===
+=== AETHONE v4.8 — flutter-ui FIRST GREEN RUN evidence (real execution) ===
 
 run_id: 41431288828 (push event, branch ci-bootstrap/v4.4)
 head_sha: 3073aa4 (commit: 'flutter-ui fix 5: stat-card text fitted ...')

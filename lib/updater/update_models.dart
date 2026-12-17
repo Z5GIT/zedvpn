@@ -10,8 +10,8 @@ library;
 
 /// Repository the updater talks to. Fixed — never taken from user input
 /// or from fetched content.
-const String updaterRepoOwner = "Z5GIT";
-const String updaterRepoName = "zvpn";
+const String updaterRepoOwner = 'Z5GIT';
+const String updaterRepoName = 'zedvpn';
 const String updaterReleasesPage =
     'https://github.com/$updaterRepoOwner/$updaterRepoName/releases';
 const String updaterLatestApi =

@@ -1,4 +1,4 @@
-=== Zed VPN v4.1 evidence digest — bionic RELRO runtime behavior + official 16KB docs ===
+=== AETHONE v4.1 evidence digest — bionic RELRO runtime behavior + official 16KB docs ===
 date: 2026-10-31T16:19:13Z
 
 --- fetched source files (sha256) ---

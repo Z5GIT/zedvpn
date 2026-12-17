@@ -117,3 +117,7 @@ Fonts stay under `design/fonts/` (already short ASCII; only the six wired `.ttf`
 | `assets/speed/drop-rain.svg` | `design/speed_glyphs/Drop Rain.svg` |
 | `assets/speed/hex-wave.svg` | `design/speed_glyphs/Hex Wave.svg` |
 | `assets/speed/needle.svg` | `design/speed_glyphs/عقربه صفحه تست سرعت.svg` |
+
+| `assets/brand/zed-mark-blue.png` | `design/brand/zed-mark-blue.png` (Zed VPN supplied artwork) |
+| `assets/brand/zed-mark-gray.png` | `design/brand/zed-mark-gray.png` (Zed VPN supplied artwork) |
+| `assets/brand/app_icon.png` | `design/brand/app-icon-blue.png` (Zed VPN supplied launcher artwork) |

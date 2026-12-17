@@ -63,9 +63,9 @@ env:
   # Old key (v1.0.1-v1.0.3) is COMPROMISED (key rotation 2026-11-26) and must
   # never sign; the rotated key comes only from the four ZEDVPN_* secrets.
   OLD_COMPROMISED_CERT_SHA256: ebf39c82fd46d5a44691aa08ce9a3ab6906874ae9d54d6e43064756f386d1c79
-  # The release certificate (== the in-app updater pin,
-  # lib/updater/signing_pin.dart + UpdateChannel.kt). Rotation #2
-  # (2026-12-14) — new 4096-bit key generated for this repository.
+  # The rotated release certificate (== the in-app updater pin,
+  # lib/updater/signing_pin.dart + UpdateChannel.kt; extracted from the
+  # real 1.0.4 / 1.0.5 APKs).
   RELEASE_CERT_SHA256: 635b718033384b72285a86828bb30f3fc07cce446ceddab54e4ac7ad2e6278f1
   # The installed build this APK must update over: the published v1.0.5
   # arm64 APK (versionCode 2006, measured 2026-12-13).
@@ -271,14 +271,11 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
 
-      # repo.maven.apache.org rate-limits shared runner IPs (HTTP 429,
-      # observed 2026-12-14). The Flutter SDK's included build (:gradle)
-      # resolves kotlin-dsl from its OWN pluginManagement repositories, so
-      # the app-level mirror is not enough. This init script only prepends
-      # the mirror to pluginManagement for every settings evaluation
-      # (including included builds) and deliberately adds NO project
-      # repositories, which would violate the included build's
-      # PREFER_SETTINGS mode.
+      # repo.maven.apache.org rate-limits shared runner IPs (HTTP 429).
+      # The Flutter SDK's included build (:gradle) resolves kotlin-dsl from its
+      # OWN pluginManagement repositories, so the app-level mirror is not
+      # enough. This init script only prepends the mirror for every settings
+      # evaluation (including included builds) and adds NO project repos.
       - name: Gradle plugin mirror for included builds (429 resilience)
         run: |
           set -euo pipefail

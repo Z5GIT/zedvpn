@@ -66,7 +66,9 @@ class ThemeToggleTile extends StatelessWidget {
           width: size,
           height: size,
           decoration: BoxDecoration(
-            color: AethColors.topTile,
+            color: store.surfaceTheme == SurfaceTheme.glass
+                ? Colors.transparent
+                : AethColors.topTile,
             borderRadius: BorderRadius.circular(AethGeometry.topTileRadius * s),
             // Owner: the round top buttons carry NO shadow, light or night.
           ),

@@ -1,10 +1,10 @@
-Zed VPN — Phase 2 CI Artifacts bundle v4 — VALIDATION LOG (ONE UNIFIED RUN)
+AETHONE — Phase 2 CI Artifacts bundle v4 — VALIDATION LOG (ONE UNIFIED RUN)
 Date: 2026-10-31T15:08:18Z
 Whole suite: set -euo pipefail — any failed copy/move/check aborts the run.
 Environment: analysis sandbox. No Android SDK/NDK, no Zig, no Rust — this is
 a STATIC validation + a flow SIMULATION. The only real binaries touched are
 the UPSTREAM Aether v2.4.0 release artifacts (sha256-verified in phase 2),
-used as EVIDENCE. NOTHING here is a real Zed VPN build, CI run or device test.
+used as EVIDENCE. NOTHING here is a real AETHONE build, CI run or device test.
 Lyrebird pin evidence (REAL, live upstream): evidence/lyrebird_pin_independent_test.txt
 ======================================================================
 ### STAGE 1 — bash -n + || true audit
@@ -21,7 +21,7 @@ YAML OK — jobs: native-build, elf-inspect, status-summary
   -> PASS: YAML parse .github/workflows/native-ci.yml
 $ JSON parse evidence/pins_summary.json
 {
-  "document": "Zed VPN Phase-2 — verified pins & evidence summary (report v3, bundle v3)",
+  "document": "AETHONE Phase-2 — verified pins & evidence summary (report v3, bundle v3)",
   "generated": "2026-10-31",
   "verification_method": "commit existence proven by `git clone --filter=blob:none` + `git checkout <sha>` (REST API returns 403 from the analysis network); raw file evidence fetched from raw.githubusercontent.com at the exact SHA; tool versions verified against official sources (developer.android.com, services.gradle.org, blog.rust-lang.org, go.dev, ziglang.org, crates.io, api.adoptium.net).",
   "source_pins": {
@@ -47,7 +47,7 @@ $ JSON parse evidence/pins_summary.json
       "existence": "VERIFIED (git checkout)",
       "upstream_base": "83aa73b9b982e7421e00117f5b0c5aceb5dda452 (VERIFIED ancestor: merge-base --is-ancestor succeeded)",
       "diff_vs_base": "8 files, +566/-3: noise.go(+239), noise_test.go(+240), parameters.go(+2), quic.go(+5), quic_test.go(+25), config.go(+5), tunnel.go(+15), tunnel_noise_test.go(+38)",
-      "note": "Aether's own psiphon-build.sh pins 83aa73b on branch shirokhorshid; Zed VPN deviates deliberately to 2956a96 per employer decision N1"
+      "note": "Aether's own psiphon-build.sh pins 83aa73b on branch shirokhorshid; AETHONE deviates deliberately to 2956a96 per employer decision N1"
     },
     "lyrebird": {
       "repository": "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird",
@@ -231,7 +231,7 @@ $ JSON parse evidence/pins_summary.json
       "Bundle v3: raw tag->SHA proof for all 6 tag-pinned GitHub Actions (lightweight tags; nttld/setup-ndk annotated tag dereferenced to commit); dtolnay/rust-toolchain b725eda = current stable HEAD, NOT in master history, only ref = moving stable branch, durable alternative d124f86 (1.99.1 branch); RELRO two-case analysis per the official Android doc — aether arm64+x86_64 official binaries are own-LOAD -> PASS (v2 FAILs were false positives); inspect_elf.sh v3 executed over the real official v2.4.0 files (9 artifacts, verdict PASS_WITH_WARNINGS: 2 x86_64 Go execs below 16KB, runtime NOT TESTED)"
     ],
     "BLOCKED": [
-      "CI execution of native-ci.yml — requires pushing to the Zed VPN repository (no repository access in the analysis environment)",
+      "CI execution of native-ci.yml — requires pushing to the AETHONE repository (no repository access in the analysis environment)",
       "Psiphon official PropagationChannelId/SponsorId for public release (N6)",
       "N8 full upgrade-gate text — truncated in transmission; employer re-confirmation requested",
       "Real-device test execution (no Android device in the analysis environment; N2 forbids emulator substitution)",
@@ -327,7 +327,7 @@ $ JSON parse evidence/pins_summary.json
       "build_native.sh v3: zeptun ndk-build intermediates moved OUT of the uploaded artifact tree ($SRC_CACHE/zeptun-build.tmp, wiped before/after; whitelist guard = exactly 6 expected outputs + manifest.json). The two remaining || true (ZIG resolution, go version -m) converted to explicit fail-closed checks — zero || true in the script (v2 claimed this while two remained).",
       "GitHub Actions pins: raw git ls-remote tag->SHA proof recorded for all 6 tag-pinned actions (evidence/actions_pins_raw_evidence.txt); dtolnay/rust-toolchain b725eda verified as current stable branch HEAD with durability analysis (NOT in master history; only ref containing it is the MOVING stable branch; durable alternative d124f86 = refs/heads/1.99.1, behaviorally identical with explicit toolchain: 1.99.1 input). NO pin changed — freeze directive respected; durability registered as WARN/NEEDS-REVIEW.",
       "inspect_elf.sh v3 hygiene check: intermediate build products inside an inspected tree are a hard failure in CI mode.",
-      "Validation v3: bash -n, YAML parse, JSON parse (jq), actionlint 1.7.7, artifact-flow simulation with independent per-ABI artifacts, v3 inspection executed over the real official v2.4.0 files. Upstream-artifact inspection is reported as EVIDENCE, never as a real Zed VPN build."
+      "Validation v3: bash -n, YAML parse, JSON parse (jq), actionlint 1.7.7, artifact-flow simulation with independent per-ABI artifacts, v3 inspection executed over the real official v2.4.0 files. Upstream-artifact inspection is reported as EVIDENCE, never as a real AETHONE build."
     ]
   },
   "bundle_v4_changes": [
@@ -765,9 +765,9 @@ $ JSON parse evidence/elf_manifest_official_v240.json (v3 copy, pre-regeneration
   -> PASS: JSON parse evidence/elf_manifest_official_v240.json (v3 copy, pre-regeneration)
 ======================================================================
 ### STAGE 3 — actionlint on the delivered .github/workflows/native-ci.yml
-file: /home/z/my-project/work_zedvpn/v4_bundle/.github/workflows/native-ci.yml
-actionlint binary: /home/z/my-project/work_zedvpn/v4_work/actionlint (1.7.7)
-$ /home/z/my-project/work_zedvpn/v4_work/actionlint -verbose .github/workflows/native-ci.yml
+file: /home/z/my-project/work_aethone/v4_bundle/.github/workflows/native-ci.yml
+actionlint binary: /home/z/my-project/work_aethone/v4_work/actionlint (1.7.7)
+$ /home/z/my-project/work_aethone/v4_work/actionlint -verbose .github/workflows/native-ci.yml
 verbose: Linting v4_bundle/.github/workflows/native-ci.yml
 verbose: Found 0 parse errors in 0 ms for v4_bundle/.github/workflows/native-ci.yml
 verbose: Rule "shellcheck" was disabled: exec: "shellcheck": executable file not found in $PATH
@@ -790,7 +790,7 @@ frozen-pin chain: build_native.sh PT_PATCHED_SHA256 vs (Aether pt-build.sh @ d58
 ======================================================================
 ### STAGE 5 — artifact-flow simulation, corrected ARM64 path, set -euo pipefail
 Upstream source of the staged files (EVIDENCE ONLY, sha256-verified in phase 2):
-  /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection
+  /home/z/my-project/work_aethone/phase2_evidence/elf_inspection
 v3 BUG (employer fix #2): the v3 simulation copied from
   aether-android-arm64-v8a.d  (WRONG — no such directory) instead of the
   real upstream path aether-android-arm64.d, so the three ARM64 Aether
@@ -799,38 +799,38 @@ v4: correct mapping + set -euo pipefail + hard assertions on every source dir.
 + for abi in arm64-v8a armeabi-v7a x86_64
 + case "$abi" in
 + src=arm64
-+ SRCDIR=/home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d
-+ test -d /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d
-+ mkdir -p /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d/aether /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/arm64-v8a/aether/aether
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d/pt/lyrebird /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt/lyrebird
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d/pt/psiphon-tunnel-core /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt/psiphon-tunnel-core
++ SRCDIR=/home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d
++ test -d /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d
++ mkdir -p /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d/aether /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/arm64-v8a/aether/aether
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d/pt/lyrebird /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt/lyrebird
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d/pt/psiphon-tunnel-core /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/arm64-v8a/aether/pt/psiphon-tunnel-core
 + for abi in arm64-v8a armeabi-v7a x86_64
 + case "$abi" in
 + src=armv7
-+ SRCDIR=/home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-armv7.d
-+ test -d /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-armv7.d
-+ mkdir -p /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-armv7.d/aether /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/armeabi-v7a/aether/aether
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-armv7.d/pt/lyrebird /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt/lyrebird
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-armv7.d/pt/psiphon-tunnel-core /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt/psiphon-tunnel-core
++ SRCDIR=/home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-armv7.d
++ test -d /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-armv7.d
++ mkdir -p /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-armv7.d/aether /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/armeabi-v7a/aether/aether
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-armv7.d/pt/lyrebird /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt/lyrebird
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-armv7.d/pt/psiphon-tunnel-core /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/armeabi-v7a/aether/pt/psiphon-tunnel-core
 + for abi in arm64-v8a armeabi-v7a x86_64
 + case "$abi" in
 + src=x86_64
-+ SRCDIR=/home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-x86_64.d
-+ test -d /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-x86_64.d
-+ mkdir -p /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/x86_64/aether/pt
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-x86_64.d/aether /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/x86_64/aether/aether
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-x86_64.d/pt/lyrebird /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/x86_64/aether/pt/lyrebird
-+ cp -- /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-x86_64.d/pt/psiphon-tunnel-core /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/x86_64/aether/pt/psiphon-tunnel-core
-+ mkdir -p /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl
++ SRCDIR=/home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-x86_64.d
++ test -d /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-x86_64.d
++ mkdir -p /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/x86_64/aether/pt
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-x86_64.d/aether /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/x86_64/aether/aether
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-x86_64.d/pt/lyrebird /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/x86_64/aether/pt/lyrebird
++ cp -- /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-x86_64.d/pt/psiphon-tunnel-core /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/x86_64/aether/pt/psiphon-tunnel-core
++ mkdir -p /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl
 + for abi in arm64-v8a armeabi-v7a x86_64
-+ cp -r /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/arm64-v8a /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/native-arm64-v8a
++ cp -r /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/arm64-v8a /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/native-arm64-v8a
 + for abi in arm64-v8a armeabi-v7a x86_64
-+ cp -r /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/armeabi-v7a /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/native-armeabi-v7a
++ cp -r /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/armeabi-v7a /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/native-armeabi-v7a
 + for abi in arm64-v8a armeabi-v7a x86_64
-+ cp -r /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/out/x86_64 /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/native-x86_64
-+ cd /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl
++ cp -r /home/z/my-project/work_aethone/v4_work/artifact_flow_run/out/x86_64 /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/native-x86_64
++ cd /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl
 + for d in native-*
 + mv native-arm64-v8a arm64-v8a
 + for d in native-*
@@ -838,17 +838,17 @@ v4: correct mapping + set -euo pipefail + hard assertions on every source dir.
 + for d in native-*
 + mv native-x86_64 x86_64
 + set +x
-  -> PASS: every copy/move succeeded under set -euo pipefail; ARM64 came from /home/z/my-project/work_zedvpn/phase2_evidence/elf_inspection/aether-android-arm64.d
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/arm64-v8a
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/arm64-v8a/aether
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/arm64-v8a/aether/pt
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/armeabi-v7a
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/armeabi-v7a/aether
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/armeabi-v7a/aether/pt
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/x86_64
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/x86_64/aether
-/home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl/x86_64/aether/pt
+  -> PASS: every copy/move succeeded under set -euo pipefail; ARM64 came from /home/z/my-project/work_aethone/phase2_evidence/elf_inspection/aether-android-arm64.d
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/arm64-v8a
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/arm64-v8a/aether
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/arm64-v8a/aether/pt
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/armeabi-v7a
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/armeabi-v7a/aether
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/armeabi-v7a/aether/pt
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/x86_64
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/x86_64/aether
+/home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl/x86_64/aether/pt
 per-ABI file assertions (final rearranged tree):
   arm64-v8a: exactly 3 real files — PASS
   arm64-v8a: no zeptun directory (upstream does not ship it) — PASS
@@ -858,9 +858,9 @@ per-ABI file assertions (final rearranged tree):
   x86_64: no zeptun directory (upstream does not ship it) — PASS
 ======================================================================
 ### STAGE 6 — inspect_elf.sh v4 on the FINAL rearranged tree (same path, no other)
-$ inspect_elf.sh --dir /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl --allow-missing --evidence-mode
-=== Zed VPN ELF/ABI inspection v4 — 2026-10-31T15:08:18Z ===
-dir: /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl
+$ inspect_elf.sh --dir /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl --allow-missing --evidence-mode
+=== AETHONE ELF/ABI inspection v4 — 2026-10-31T15:08:18Z ===
+dir: /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl
 mode: EVIDENCE (violations recorded, exit 0 — upstream artifact runs only) / missing-artifacts: allowed+recorded (NOT TESTED)
 rules: developer.android.com/guide/practices/page-sizes —
   LOAD: p_align >= 16384 on arm64-v8a & x86_64 (16KB arches), p_vaddr = p_offset (mod p_align) and (mod 16384); armeabi-v7a = 4KB arch -> 16KB N/A, 4KB validity enforced
@@ -1027,13 +1027,13 @@ rules: developer.android.com/guide/practices/page-sizes —
 === verdict: PASS_WITH_WARNINGS — failures=0 warnings=2 missing=9 pass_with_warnings=2 ===
 === runtime 16 KB environment: NOT TESTED (static ELF inspection only) | zipalign -P 16: NOT TESTED (no APK) ===
 evidence-mode: exit 0 (violations above are FINDINGS about the inspected upstream artifacts, not CI results)
-  -> PASS: inspect_elf.sh --dir /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dl --allow-missing --evidence-mode
+  -> PASS: inspect_elf.sh --dir /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dl --allow-missing --evidence-mode
 $ regenerated manifest parses as valid JSON
 JSON OK
   -> PASS: regenerated manifest parses as valid JSON
 $ inspect_elf.sh CI-mode rejects a tree with intermediates
-=== Zed VPN ELF/ABI inspection v4 — 2026-10-31T15:08:19Z ===
-dir: /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dirty
+=== AETHONE ELF/ABI inspection v4 — 2026-10-31T15:08:19Z ===
+dir: /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dirty
 mode: CI (strict) / missing-artifacts: fatal
 rules: developer.android.com/guide/practices/page-sizes —
   LOAD: p_align >= 16384 on arm64-v8a & x86_64 (16KB arches), p_vaddr = p_offset (mod p_align) and (mod 16384); armeabi-v7a = 4KB arch -> 16KB N/A, 4KB validity enforced
@@ -1041,8 +1041,8 @@ rules: developer.android.com/guide/practices/page-sizes —
   zipalign -P 16 stays a SEPARATE check (no APK exists — NOT TESTED)
   static ELF compliance != runtime proof: runtime_16kb_env = NOT TESTED for every artifact
 
-  [FAIL] intermediate build product inside the artifact tree (must never be uploaded): /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dirty/arm64-v8a/zeptun-build
-  [FAIL] intermediate build product inside the artifact tree (must never be uploaded): /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dirty/arm64-v8a/zeptun-build/ndk-obj/foo.o
+  [FAIL] intermediate build product inside the artifact tree (must never be uploaded): /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dirty/arm64-v8a/zeptun-build
+  [FAIL] intermediate build product inside the artifact tree (must never be uploaded): /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dirty/arm64-v8a/zeptun-build/ndk-obj/foo.o
 ================ [arm64-v8a] ================
 --- [arm64-v8a] zeptun/libzeptun.so | MISSING — component not built in this run — NOT TESTED ---
 --- [arm64-v8a] zeptun/libzeptun-jni.so | MISSING — component not built in this run — NOT TESTED ---
@@ -1052,7 +1052,7 @@ rules: developer.android.com/guide/practices/page-sizes —
 --- [arm64-v8a] aether/pt/lyrebird | MISSING — component not built in this run — NOT TESTED ---
 [abi armeabi-v7a] no directory — leg not built / not downloaded
 [abi x86_64] no directory — leg not built / not downloaded
-  [FAIL] no artifacts found under /home/z/my-project/work_zedvpn/v4_work/artifact_flow_run/dirty (did native-build run?)
+  [FAIL] no artifacts found under /home/z/my-project/work_aethone/v4_work/artifact_flow_run/dirty (did native-build run?)
   [FAIL] 6 expected artifact(s) missing (strict CI mode)
 === verdict: FAIL — failures=4 warnings=0 missing=6 pass_with_warnings=0 ===
 === runtime 16 KB environment: NOT TESTED (static ELF inspection only) | zipalign -P 16: NOT TESTED (no APK) ===
@@ -1090,15 +1090,15 @@ SUMMARY OF THIS RUN
   7. counts .............................. inspected=9 missing=9 — match across log/manifest/tree
   8. multi-RELRO non-regression .......... PASS (9/9 records identical to v3; segment_count=1 each)
 STATUS: static validation + flow simulation over UPSTREAM EVIDENCE.
-NOT TESTED: GitHub Actions execution, real Zed VPN builds, device tests,
+NOT TESTED: GitHub Actions execution, real AETHONE builds, device tests,
 16KB runtime, zipalign -P 16 (no APK). The upstream artifacts inspected
-here are EVIDENCE, not Zed VPN build products.
+here are EVIDENCE, not AETHONE build products.
 $ artifact_flow_summary.json parses
 {
   "single_run": true,
   "date": "2026-10-31T15:08:19Z",
   "set_flags": "set -euo pipefail",
-  "upstream_label": "EVIDENCE ONLY — upstream Aether v2.4.0 release artifacts, NOT an Zed VPN build",
+  "upstream_label": "EVIDENCE ONLY — upstream Aether v2.4.0 release artifacts, NOT an AETHONE build",
   "arm64_source_path_fix": {
     "v3_wrong": "aether-android-arm64-v8a.d",
     "v4_correct": "aether-android-arm64.d"

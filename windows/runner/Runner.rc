@@ -55,7 +55,7 @@ END
 IDI_APP_ICON            ICON                    "resources\\app_icon.ico"
 
 // v4.39 — the tray face: the owner's mark EXACTLY as delivered (the
-// transparent face of design/brand/zedvpn-logo.svg; regenerate with
+// transparent face of design/brand/aethone-logo.svg; regenerate with
 // scripts/render_brand_icons.py). The app face (IDI_APP_ICON, the same
 // mark on white) is what the Start menu / taskbar / window caption show.
 IDI_TRAY_ICON           ICON                    "resources\\tray_icon.ico"
@@ -95,13 +95,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "Z5GIT" "\0"
-            VALUE "FileDescription", "zedvpn" "\0"
+            VALUE "CompanyName", "com.chakcaad" "\0"
+            VALUE "FileDescription", "aethone" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "zedvpn" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Z5GIT. All rights reserved." "\0"
-            VALUE "OriginalFilename", "zedvpn.exe" "\0"
-            VALUE "ProductName", "zedvpn" "\0"
+            VALUE "InternalName", "aethone" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 com.chakcaad. All rights reserved." "\0"
+            VALUE "OriginalFilename", "aethone.exe" "\0"
+            VALUE "ProductName", "aethone" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

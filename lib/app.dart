@@ -4,6 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/cupertino.dart' show CupertinoLocalizations;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:glisse_flutter/glisse_flutter.dart';
 
 import 'connection/connection_store.dart';
 import 'connection/desktop_window.dart';
@@ -355,17 +356,32 @@ class _ZedVpnAppState extends State<ZedVpnApp>
           // r31 — the desktop phone frame: any window size the user drags
           // to is letterboxed to the design aspect (no page overflows);
           // inert on Android, on the test hosts and at the default window.
-          builder: (context, child) => DesktopFrame(
-            // r32 — the Windows title bar's hover washes follow the
-            // animations-off switch (and the platform reduce-motion).
-            motionStyleOf: () => widget.store.effectiveMotionStyle(context),
-            child: AethPaletteRebuildScope(
-              child: ThemeRevealHost(
-                styleOf: () => widget.store.effectiveMotionStyle(context),
-                child: child ?? const SizedBox.shrink(),
+          builder: (context, child) {
+            final glassBase = AethThemeSync.light
+                ? GlassThemeData.light()
+                : GlassThemeData.dark();
+            final refraction = widget.store.glassRefraction / 100.0;
+            final glassTheme = glassBase.copyWith(
+              glassBend: 2.5 * refraction,
+              glassDispersion: 1.2 * refraction,
+              fill: AethThemeSync.palette.accent,
+              quality: GlassQuality.auto,
+            );
+            return GlassTheme(
+              data: glassTheme,
+              child: DesktopFrame(
+                // r32 — the Windows title bar's hover washes follow the
+                // animations-off switch (and the platform reduce-motion).
+                motionStyleOf: () => widget.store.effectiveMotionStyle(context),
+                child: AethPaletteRebuildScope(
+                  child: ThemeRevealHost(
+                    styleOf: () => widget.store.effectiveMotionStyle(context),
+                    child: child ?? const SizedBox.shrink(),
+                  ),
+                ),
               ),
-            ),
-          ),
+            );
+          },
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,

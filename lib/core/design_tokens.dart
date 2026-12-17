@@ -483,11 +483,11 @@ abstract final class AethRadius {
 
   /// Dark cards — corner radius pixel-measured on the reference frames:
   /// protocol card (62 tall) and stat cards (65 tall) both ≈16.
-  static const double card = 16;
+  static const double card = 18;
 
   /// v5 — the redesigned protocol card: 336×62, `border-radius: 17px`
   /// (owner CSS «Rectangle 13»).
-  static const double protocolCard = 17;
+  static const double protocolCard = 19;
 
   /// FAB column container radius (65×138 squircle column, ≈20).
   static const double fabColumn = 20;
@@ -596,9 +596,9 @@ abstract final class AethGeometry {
 
   /// Top-bar icon tile (owner CSS Rectangle 9): 50×50; v5 («نمای 2»): the
   /// glyph ink measures ≈28–30 on the committed frames → glyph ≈32.
-  static const double topTileSize = 50;
-  static const double topTileIcon = 32;
-  static const double topTileRadius = 16;
+  static const double topTileSize = 48;
+  static const double topTileIcon = 26;
+  static const double topTileRadius = 15;
 
   /// Brand mark behind the wordmark (آیکون اپ/2.svg) — measured on the
   /// reference frames: 37×39 px centered on the wordmark center.

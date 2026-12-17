@@ -1,4 +1,4 @@
-=== Zed VPN v4.3 — focused validation of the documentation revision ===
+=== AETHONE v4.3 — focused validation of the documentation revision ===
 bash -n build_native.sh: exit 0
 bash -n inspect_elf.sh: exit 0
 surface_facts_v43.json parse: exit 0

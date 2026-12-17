@@ -1,4 +1,4 @@
-=== Zed VPN Phase2 evidence verification 2026-10-31T09:40:36Z ===
+=== AETHONE Phase2 evidence verification 2026-10-31T09:40:36Z ===
 --- 1. Commit existence verification ---
 [COMMIT FAIL] CluvexStudio/Aether @ d58f9d568083129ce2c767c85054021eb3ee6a38 — HTTP 403
 [COMMIT FAIL] Noisemux/zeptun @ 08a1ab05aab315b7872ed582c52b7c230930d05d — HTTP 403

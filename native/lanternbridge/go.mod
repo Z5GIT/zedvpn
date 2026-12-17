@@ -1,4 +1,4 @@
-module github.com/z5git/zvpn/lanternbridge
+module github.com/z5git/zedvpn/lanternbridge
 
 go 1.26.10
 

@@ -110,6 +110,7 @@ abstract final class AppAssets {
   /// اینستاگرام از Instagram.svg استفاده کن که توی پوشه آیکون های اپ
   /// هست». The repo row rides the committed GitHub logo (logoGithub).
   static const String iconSend3 = '$_icons/send-3.svg';
+  static const String iconInstagram = '$_icons/instagram.svg';
 
   // --- v4.34 light mode (owner round 10): the theme-toggle icons the
   // owner named — «آیکون با نام Sun 1 برای حالت لایت و آیکون با نام Moon
@@ -159,6 +160,8 @@ abstract final class AppAssets {
   /// splash centre; same pixels as design/brand/app-icon-blue.png, from
   /// which the mipmap ic_launcher PNGs and the native splash are cut).
   static const String appIcon = 'assets/brand/app_icon.png';
+  static const String zedMarkBlue = 'assets/brand/zed-mark-blue.png';
+  static const String zedMarkGray = 'assets/brand/zed-mark-gray.png';
 
   // --- v4.15 (owner settings round #1/#7/#8): the three real set icons the
   // owner named for the settings page — «Security Safe.svg» for the
@@ -385,6 +388,8 @@ abstract final class AppAssets {
   static List<String> get allReferenced => [
         appLogoConnected,
         appIcon,
+        zedMarkBlue,
+        zedMarkGray,
         appLogoNeutralWhite,
         patternDisconnectedLeft,
         patternDisconnectedRight,
@@ -405,6 +410,7 @@ abstract final class AppAssets {
         iconSend,
         // v1.0.0 — the About-card link rows (Send 3 / Instagram).
         iconSend3,
+        iconInstagram,
         iconOff,
         iconActivity4,
         iconRight2,

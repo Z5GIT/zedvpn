@@ -1,4 +1,4 @@
-/home/z/my-project/work_zedvpn/v4_work/lyrebird_proxy_arm64_clean: go1.26.3
+/home/z/my-project/work_aethone/v4_work/lyrebird_proxy_arm64_clean: go1.26.3
 	path	gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird
 	mod	gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird	(devel)	
 	dep	filippo.io/edwards25519	v1.1.0	h1:FNf4tywRC1HmFuKW5xopWpigGjJKiJSV0Cqo0cJWDaA=

@@ -18,7 +18,7 @@
 ;     to remove its driver.
 ;
 ; Compiled by .github/workflows/windows-installer.yml:
-;   iscc /DAppVersion=1.0.5 /DAppBuild=6 /DSourceDir=<bundle>
+;   iscc /DAppVersion=1.0.6 /DAppBuild=8 /DSourceDir=<bundle>
 ;        /DRedistFile=<vc_redist.x64.exe> /DOutputDir=<dist> zedvpn.iss
 ; and, for the native Windows ARM64 build, by windows-installer-arm64.yml
 ; with /DAppArch=arm64 (/DRedistFile=<vc_redist.arm64.exe>). AppArch
@@ -58,8 +58,8 @@ AppName=Zed VPN
 AppVersion={#AppVersion}
 AppVerName=Zed VPN {#AppVersion}
 AppPublisher=Z5GIT
-AppPublisherURL=https://github.com/Z5GIT/zvpn
-AppSupportURL=https://t.me/z_index_net
+AppPublisherURL=https://github.com/Z5GIT/zedvpn
+AppSupportURL=https://t.me/Zed VPN
 VersionInfoVersion={#AppVersion}.{#AppBuild}
 VersionInfoProductName=Zed VPN
 VersionInfoCompany=Z5GIT
@@ -80,7 +80,7 @@ UninstallDisplayName=Zed VPN
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-AppMutex=ZEDVPN_SingleInstance_Mutex
+AppMutex=Zed VPN_SingleInstance_Mutex
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes

@@ -139,18 +139,18 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                 keyId: 'repository',
                 icon: AppAssets.logoGithub,
                 title: strings.githubRow,
-                trailingValue: 'Z5GIT/zvpn',
+                trailingValue: 'Z5GIT/zedvpn',
                 chevron: false,
                 onTap: () => _openLink(repositoryUrl),
               ),
               const SubSectionDivider(),
-              // «آدرس تلگرام: t.me/z_index_net … برای تلگرام از آیکون: Send 3
-              // استفاده کن» — the owner-named glyph.
+              // Zed support channel — the requested @zedvpn_ir handle
+              // and the app's existing send glyph.
               SettingNavRow(
                 keyId: 'telegram',
                 icon: AppAssets.iconSend3,
                 title: strings.telegramRow,
-                trailingValue: '@z_index_net',
+                trailingValue: '@zedvpn_ir',
                 chevron: false,
                 onTap: () => _openLink(telegramChannelUrl),
               ),

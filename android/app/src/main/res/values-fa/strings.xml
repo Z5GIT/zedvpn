@@ -1,27 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Persian notification strings (the design language). -->
-    <string name="vpn_channel_name">تونل Zed VPN</string>
-    <string name="vpn_notification_title">Zed VPN</string>
+    <string name="vpn_channel_name">تونل زد وی‌پی‌ان</string>
+    <string name="vpn_notification_title">زد وی‌پی‌ان</string>
     <string name="vpn_notification_text">سرویس تونل در حال اجراست</string>
     <!-- v4.41 (round 17, item 12): the notifications' Disconnect action. -->
     <string name="vpn_notification_disconnect">قطع اتصال</string>
     <!-- v4.19 (#7): the proxy-mode process-hold service notification. -->
-    <string name="core_channel_name">پروکسی Zed VPN</string>
-    <string name="core_notification_title">Zed VPN</string>
+    <string name="core_channel_name">پروکسی زد وی‌پی‌ان</string>
+    <string name="core_notification_title">زد وی‌پی‌ان</string>
     <string name="core_notification_text">سرویس پروکسی در حال اجراست</string>
 
     <!-- v2.1.0 — سطوح کنترل سنتر: کاشی تنظیمات سریع + ویجت صفحه اصلی. -->
-    <string name="tile_label">Zed VPN</string>
+    <string name="tile_label">زد وی‌پی‌ان</string>
     <string name="tile_state_connected">متصل</string>
     <string name="tile_state_disconnected">قطع</string>
     <string name="widget_state_connected">متصل و ایمن</string>
     <string name="widget_state_disconnected">غیرفعال</string>
     <string name="widget_toggle_desc">قطع و وصل اتصال</string>
-    <string name="widget_description">کارت اتصال Zed VPN</string>
+    <string name="widget_description">کارت اتصال زد وی‌پی‌ان</string>
 
     <!-- v1.0.1 (motion-line merge) — ویجت ۴×۲ صفحه اصلی گوشی. -->
-    <string name="widget_label">Zed VPN</string>
+    <string name="widget_label">زد وی‌پی‌ان</string>
     <string name="widget_status_connected">تحت حفاظت — تونل برقرار است</string>
     <string name="widget_status_connecting">در حال اتصال…</string>
     <string name="widget_status_idle">متصل نیستید</string>

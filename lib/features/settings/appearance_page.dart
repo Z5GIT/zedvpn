@@ -77,6 +77,51 @@ class AppearanceSettingsPage extends StatelessWidget {
           child: SettingInfoText(strings.themeAutoNote),
         ),
 
+        // ---- Zed: surface appearance (strictly visual; VPN engines untouched) ----
+        SizedBox(height: 24 * s),
+        SubSectionHeading(
+          icon: AppAssets.iconPalette,
+          title: strings.secSurfaceTheme,
+        ),
+        const SubSectionGap.headingToCard(),
+        SubSectionCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SettingSegmented<SurfaceTheme>(
+                keyId: 'surface-theme',
+                options: [
+                  (SurfaceTheme.classic, strings.surfaceThemeClassic),
+                  (SurfaceTheme.glass, strings.surfaceThemeGlass),
+                ],
+                selected: store.surfaceTheme,
+                onSelect: store.setSurfaceTheme,
+              ),
+              if (store.surfaceTheme == SurfaceTheme.glass) ...[
+                const SubSectionGap.betweenRows(),
+                SettingLabel('${strings.glassRefraction} · ${store.glassRefraction}%'),
+                Slider(
+                  key: const ValueKey('zed-glass-refraction'),
+                  value: store.glassRefraction.toDouble(),
+                  min: 0,
+                  max: 100,
+                  divisions: 20,
+                  onChanged: (v) => store.setGlassRefraction(v.round()),
+                ),
+                const SubSectionDivider(),
+                SettingToggleRow(
+                  keyId: 'glass-animations',
+                  icon: AppAssets.iconActivity4,
+                  title: strings.glassAnimations,
+                  description: strings.glassAnimationsDesc,
+                  value: store.glassAnimationsEnabled,
+                  onChanged: store.setGlassAnimationsEnabled,
+                ),
+              ],
+            ],
+          ),
+        ),
+
         // ---- 2. App language ----
         SizedBox(height: 24 * s),
         SubSectionHeading(
@@ -141,44 +186,6 @@ class AppearanceSettingsPage extends StatelessWidget {
         ),
         const SubSectionGap.headingToCard(),
         SubSectionCard(child: AccentPicker(store: store)),
-
-        // ---- Liquid Glass (visual-only; protocol and engine settings untouched) ----
-        SizedBox(height: 24 * s),
-        SubSectionHeading(
-          icon: AppAssets.iconPalette,
-          title: strings.liquidGlass,
-        ),
-        const SubSectionGap.headingToCard(),
-        SubSectionCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SettingToggleRow(
-                keyId: 'liquid-glass-enabled',
-                icon: AppAssets.iconPalette,
-                title: strings.liquidGlass,
-                value: store.liquidGlassEnabled,
-                onChanged: store.setLiquidGlassEnabled,
-              ),
-              if (store.liquidGlassEnabled) ...[
-                const SubSectionDivider(),
-                _GlassSlider(
-                  title: strings.glassRefraction,
-                  value: store.glassRefraction,
-                  onChanged: store.setGlassRefraction,
-                  valueLabel: strings.glassPercent.replaceFirst('{n}', '${store.glassRefraction}'),
-                ),
-                const SubSectionDivider(),
-                _GlassSlider(
-                  title: strings.glassAnimation,
-                  value: store.glassAnimation,
-                  onChanged: store.setGlassAnimation,
-                  valueLabel: strings.glassPercent.replaceFirst('{n}', '${store.glassAnimation}'),
-                ),
-              ],
-            ],
-          ),
-        ),
 
         // ---- 6. Animation ----
         SizedBox(height: 24 * s),
@@ -274,22 +281,4 @@ class _LanguagePicker extends StatelessWidget {
       ],
     );
   }
-}
-
-
-class _GlassSlider extends StatelessWidget {
-  const _GlassSlider({required this.title, required this.value, required this.onChanged, required this.valueLabel});
-  final String title;
-  final int value;
-  final ValueChanged<int> onChanged;
-  final String valueLabel;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Row(children: [Expanded(child: SettingLabel(title)), Text(valueLabel, style: settingsDescStyle(1))]),
-      Slider(value: value.toDouble(), min: 0, max: 100, divisions: 100, onChanged: (v) => onChanged(v.round())),
-    ],
-  );
 }

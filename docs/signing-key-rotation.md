@@ -67,10 +67,10 @@ keytool -list -v -keystore zedvpn-release-2026.p12 | grep SHA256
 # 3. base64 for the secret (single line)
 base64 -w0 zedvpn-release-2026.p12 > keystore.b64        # macOS: base64 -i zedvpn-release-2026.p12 -o keystore.b64
 # 4. create the secrets (GitHub CLI, or Settings › Secrets and variables › Actions)
-gh secret set ZEDVPN_KEYSTORE_B64      -R Z5GIT/zvpn < keystore.b64
-gh secret set ZEDVPN_KEYSTORE_PASSWORD -R Z5GIT/zvpn      # paste when prompted
-gh secret set ZEDVPN_KEY_ALIAS         -R Z5GIT/zvpn --body zedvpn-release-2026
-gh secret set ZEDVPN_KEY_PASSWORD      -R Z5GIT/zvpn      # same as the store password (PKCS12)
+gh secret set ZEDVPN_KEYSTORE_B64      -R Z5GIT/zedvpn < keystore.b64
+gh secret set ZEDVPN_KEYSTORE_PASSWORD -R Z5GIT/zedvpn      # paste when prompted
+gh secret set ZEDVPN_KEY_ALIAS         -R Z5GIT/zedvpn --body zedvpn-release-2026
+gh secret set ZEDVPN_KEY_PASSWORD      -R Z5GIT/zedvpn      # same as the store password (PKCS12)
 shred -u keystore.b64                                             # macOS: rm -P keystore.b64
 ```
 
@@ -92,7 +92,7 @@ by the owner after the new-key release is out:
 
 1. Announce a freeze; make sure every open branch is pushed; record every branch and tag
    (`git ls-remote --heads --tags origin`).
-2. Fresh mirror clone: `git clone --mirror https://github.com/Z5GIT/zvpn.git zedvpn-purge.git`.
+2. Fresh mirror clone: `git clone --mirror https://github.com/Z5GIT/zedvpn.git zedvpn-purge.git`.
 3. `pip install git-filter-repo`, then in the mirror:
    `git filter-repo --invert-paths --path android/app/zedvpn-release.keystore`
    and replace the passwords in old `build.gradle.kts` versions:
@@ -114,27 +114,3 @@ by the owner after the new-key release is out:
   fingerprint and a security notice; treat every APK signed after the leak date as untrusted.
 * **Secret deleted / corrupted in GitHub**: restore it from the offline backup (§5), re-run CI.
 * **CI prints an unexpected signer fingerprint**: do not publish; compare with the backup's fingerprint.
-
----
-
-## 8. Rotation #2 — fresh key for the Z5GIT/zedvpn repository (2026-12-14)
-
-The `zedvpn` repository was created on 2026-12-14 from the v1.0.5 source
-bundle, with no access to the four secrets of `Z5GIT/zvpn`. A new permanent
-release key was generated for it:
-
-| | |
-|---|---|
-| Alias / DN | `zedvpn-release-2026` / `CN=Zed VPN Release 2026, O=Z5GIT` |
-| Type | PKCS12, RSA 4096, SHA384withRSA, validity 10,950 days |
-| **Cert SHA-256** | `63:5B:71:80:33:38:4B:72:28:5A:86:82:8B:B3:0F:3F:C0:7C:CE:44:6C:ED:DA:B5:4E:4A:C7:AD:2E:62:78:F1` |
-| Secrets | `ZEDVPN_KEYSTORE_B64`, `ZEDVPN_KEYSTORE_PASSWORD`, `ZEDVPN_KEY_ALIAS`, `ZEDVPN_KEY_PASSWORD` on `Z5GIT/zedvpn` |
-
-The pin is updated in `lib/updater/signing_pin.dart`,
-`android/app/src/main/kotlin/com/zedvpn/app/update/UpdateChannel.kt` and
-`RELEASE_CERT_SHA256` in `.github/workflows/android-release-arm64.yml`.
-
-Because this is a clean break, an install signed by the `zvpn` key (or the
-old compromised key) cannot be updated in place with a `zedvpn` build; users
-must export settings, uninstall and reinstall. Back the new keystore up as in
-§5 — losing it ends update continuity for this repository.

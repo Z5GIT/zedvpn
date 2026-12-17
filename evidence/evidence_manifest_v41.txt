@@ -1,4 +1,4 @@
-=== Zed VPN v4.1 addendum — raw evidence manifest (delivered folder) ===
+=== AETHONE v4.1 addendum — raw evidence manifest (delivered folder) ===
 generated: 2026-10-31T16:27:04Z
 all checks executed 2026-10-31 (UTC) in the analysis environment
 

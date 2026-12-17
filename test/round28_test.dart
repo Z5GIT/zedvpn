@@ -181,11 +181,11 @@ void main() {
       expect(adapter, contains("'routesFile': routesFile ?? ''"));
       expect(adapter, contains('materializeLanternRoutes('));
       final activity = File(
-        'android/app/src/main/kotlin/com/chakcaad/zedvpn/MainActivity.kt',
+        'android/app/src/main/kotlin/com/zedvpn/app/MainActivity.kt',
       ).readAsStringSync();
       expect(activity, contains('call.argument<String>("routesFile")'));
       final sidecar = File(
-        'android/app/src/main/kotlin/com/chakcaad/zedvpn/LanternSidecar.kt',
+        'android/app/src/main/kotlin/com/zedvpn/app/LanternSidecar.kt',
       ).readAsStringSync();
       expect(sidecar, contains('"--routes-file", routesFile'));
       final main = File('native/lanternbridge/cmd/lanternsidecar/main.go')

@@ -1,4 +1,4 @@
-Zed VPN — multi-PT_GNU_RELRO test (bundle v4, employer fix #4)
+AETHONE — multi-PT_GNU_RELRO test (bundle v4, employer fix #4)
 Date: 2026-10-31T14:44:58Z
 
 Employer requirement: inspect_elf.sh v3 analyzed only the FIRST PT_GNU_RELRO
@@ -9,7 +9,7 @@ No unanalyzed segment can hide under a PASS anymore.
 
 No real toolchain emits two RELRO segments, so the multi-segment path is
 exercised with SYNTHETIC minimal ELF64 fixtures (generator + binaries in
-evidence/fixtures/ — SYNTHETIC TEST OBJECTS, not Zed VPN build products,
+evidence/fixtures/ — SYNTHETIC TEST OBJECTS, not AETHONE build products,
 not upstream artifacts, never shipped):
   fixture A: seg1 own-load PASS + seg2 shared-load FAIL -> aggregate FAIL
   fixture B: both segments own-load PASS               -> aggregate PASS

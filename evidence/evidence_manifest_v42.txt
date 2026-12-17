@@ -1,4 +1,4 @@
-=== Zed VPN v4.2 — sha256 manifest of every file in the package ===
+=== AETHONE v4.2 — sha256 manifest of every file in the package ===
 generated: 2026-11-01T11:31:15Z   (the ZIP container hash is recorded OUTSIDE the package)
 ce2ef44b4ad093bec0ad4ca6f5882a7f7f8dbfee57d6ebb39e186437b8c19dfd  .github/workflows/native-ci.yml
 a7da75d3382e947ac140f835b0d3396bef1dcd2cc2182bf1fabb18ae762f70cb  README.md

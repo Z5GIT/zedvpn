@@ -175,7 +175,7 @@ Map<String, Object?> releaseJson({
   Map<String, String> digests = const {},
   int apkSize = 10,
 }) {
-  final base = 'https://github.com/Z5GIT/zvpn/releases/download/v$version';
+  final base = 'https://github.com/Z5GIT/zedvpn/releases/download/v$version';
   Map<String, Object?> asset(String name, int size, String ct) => {
     'name': name,
     'size': size,
@@ -190,7 +190,7 @@ Map<String, Object?> releaseJson({
     'name': 'Zed VPN $version',
     'draft': draft,
     'prerelease': prerelease,
-    'html_url': 'https://github.com/Z5GIT/zvpn/releases/tag/v$version',
+    'html_url': 'https://github.com/Z5GIT/zedvpn/releases/tag/v$version',
     'published_at': '2026-12-01T10:00:00Z',
     'body': body.replaceAll('VERSION', version),
     'assets': [

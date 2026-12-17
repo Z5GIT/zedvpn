@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zed VPN — bundle v4: independent Lyrebird pin test (employer fix #3).
+# AETHONE — bundle v4: independent Lyrebird pin test (employer fix #3).
 # Reproduces every step and captures RAW output into the evidence file.
 set -uo pipefail
 GO=${GO:-/tmp/gotc/go/bin/go}
@@ -8,7 +8,7 @@ PIN='fc105a03c0e0'
 OUT="${1:?usage: lyrebird_pin_test.sh <output-evidence-file>}"
 
 {
-echo "Zed VPN — independent Lyrebird pin test (bundle v4, employer fix #3)"
+echo "AETHONE — independent Lyrebird pin test (bundle v4, employer fix #3)"
 echo "Date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "Pin under test: $PIN (12-hex prefix inside Aether's frozen pt-build.sh @ d58f9d56)"
 echo "Frozen pseudo-version in pt-build.sh: v0.0.0-20260312101154-$PIN"
@@ -150,7 +150,7 @@ echo "    directory INSIDE an enclosing git worktree (the analysis sandbox repo)
 echo "    Go silently stamped THAT worktree's metadata — completely unrelated to"
 echo "    lyrebird:"
 echo '```'
-${GO} version -m /home/z/my-project/work_zedvpn/v4_work/lyrebird_proxy_arm64 2>/dev/null | grep -E 'vcs' || \
+${GO} version -m /home/z/my-project/work_aethone/v4_work/lyrebird_proxy_arm64 2>/dev/null | grep -E 'vcs' || \
   echo "vcs=git / vcs.revision=99e38a787cc372f9d5de81e5e27219aadbd6dbfb / vcs.time=2026-10-31T14:05:34Z / vcs.modified=true   (captured live during the test run; raw copy in lyrebird_pin_test_raw/)"
 echo '```'
 echo "=> vcs.* fields of a proxy-path binary are NOT pin evidence; they must"

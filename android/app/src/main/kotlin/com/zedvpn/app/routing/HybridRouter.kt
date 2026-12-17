@@ -173,11 +173,16 @@ object HybridRouter {
             val p = policy.get()
             val metering = com.zedvpn.app.analytics.TrafficMeter.active
             val shieldOn = com.zedvpn.app.shield.FamilyShield.active
+            // Smart Data Manager: an armed quota sees every flow (to keep its
+            // owner table honest) but asks for the owner lookup only while
+            // some app is really blocked — one shared lookup, never a second.
+            val quota = com.zedvpn.app.datamanager.QuotaGuard.tracking
             val needUid = com.zedvpn.app.shield.RouteGate.needsUid(
                 shieldOn && com.zedvpn.app.shield.FamilyShield.needsUid,
                 p?.hasAppRules == true,
                 metering,
-            )
+            ) || (quota && com.zedvpn.app.datamanager.QuotaGuard.needsUid) ||
+                com.zedvpn.app.datamanager.AppMeter.active
             // no context yet (should not happen on a routed start): leave the
             // lookup to the meter's own fallback instead of booking INVALID
             val uid = if (needUid && appContext != null) ownerUid(proto, src, sport, dst, dport) else null
@@ -185,6 +190,22 @@ object HybridRouter {
                 com.zedvpn.app.shield.FamilyShield.decide(proto, src, sport, dst, dport, name, uid, shield, shieldAware)
             } else {
                 null
+            }
+            // Smart Data Manager (docs/data-manager.md §4): AFTER Family
+            // Shield (a shield block stays a shield block), BEFORE the hybrid
+            // policy and any dial — an over-quota app's flow is refused here
+            // (fail-closed reject, never "direct"); an unknown owner never is.
+            // A failure inside the quota check fails OPEN (the flow goes on as
+            // before): a data limit must never take the whole tunnel down.
+            if (quota && sd !is com.zedvpn.app.shield.ShieldDecision.Decision.Block &&
+                runCatching { com.zedvpn.app.datamanager.QuotaGuard.refuseFlow(proto, src, sport, dst, dport, uid) }.getOrDefault(false)
+            ) {
+                return ROUTE_REJECT // counted by QuotaGuard, not as a hybrid refusal
+            }
+            // Smart Data Manager: the per-app meter learns the owner of every
+            // flow that was not refused (one shared lookup, above)
+            if (sd !is com.zedvpn.app.shield.ShieldDecision.Decision.Block) {
+                runCatching { com.zedvpn.app.datamanager.AppMeter.onFlowOpen(proto, src, sport, dst, dport, uid) }
             }
             val out = com.zedvpn.app.shield.RouteGate.combine(sd, metering) {
                 if (p == null) ROUTE_DEFAULT else hybridAnswer(p, uid, name, dst)

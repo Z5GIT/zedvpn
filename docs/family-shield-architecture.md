@@ -77,7 +77,7 @@ Rule flags: `parent_block`, `parent_allow`.
 DNS time has no uid, so it applies 1, 2, 4, 5, 6; flow time adds 3. Because level 3 only ever *adds*
 a block, DNS-time and flow-time decisions can not contradict each other.
 
-## 5. Kotlin layer (`android/app/src/main/kotlin/com/chakcaad/zedvpn/shield/`)
+## 5. Kotlin layer (`android/app/src/main/kotlin/com/zedvpn/app/shield/`)
 
 | File | Role | JVM-tested |
 |---|---|---|

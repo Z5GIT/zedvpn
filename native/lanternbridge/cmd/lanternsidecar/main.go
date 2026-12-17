@@ -21,7 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/z5git/zvpn/lanternbridge"
+	"github.com/z5git/zedvpn/lanternbridge"
 )
 
 type controlRequest struct {

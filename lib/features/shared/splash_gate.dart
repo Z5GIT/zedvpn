@@ -300,7 +300,7 @@ class SplashScene extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      'Zed VPN',
+                      'ZED VPN',
                       key: const ValueKey('splash-wordmark'),
                       textDirection: TextDirection.ltr,
                       style: TextStyle(

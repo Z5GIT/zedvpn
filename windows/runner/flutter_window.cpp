@@ -16,7 +16,7 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 FlutterWindow::~FlutterWindow() {}
 
 UINT FlutterWindow::ShowInstanceMessage() {
-  static const UINT message = RegisterWindowMessageW(L"ZEDVPN_SHOW_INSTANCE");
+  static const UINT message = RegisterWindowMessageW(L"Zed VPN_SHOW_INSTANCE");
   return message;
 }
 

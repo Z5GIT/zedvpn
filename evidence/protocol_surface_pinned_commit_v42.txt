@@ -1,4 +1,4 @@
-=== Zed VPN v4.2 evidence — protocol/scan-mode surface of the PINNED Aether commit (for docs/FEATURE_MATRIX.md + docs/SMART_AUTO_SPEC.md) ===
+=== AETHONE v4.2 evidence — protocol/scan-mode surface of the PINNED Aether commit (for docs/FEATURE_MATRIX.md + docs/SMART_AUTO_SPEC.md) ===
 date: 2026-11-01T11:23:27Z
 
 pinned commit (N8, frozen): d58f9d568083129ce2c767c85054021eb3ee6a38 (Aether 2.4.0)

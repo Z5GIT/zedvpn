@@ -1,4 +1,4 @@
-Zed VPN — GitHub Actions pin evidence, RAW (bundle v3)
+AETHONE — GitHub Actions pin evidence, RAW (bundle v3)
 Date: 2026-10-31 (UTC) — all commands run from the analysis environment
 Method: git ls-remote (tag->SHA), full clone + git object inspection (history/durability)
 NOTE: api.github.com REST returns 403 from this network (recorded in earlier sessions);

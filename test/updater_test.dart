@@ -81,7 +81,7 @@ void main() {
         'SHA256SUMS.txt',
         'SHA256SUMS-android.txt',
       ]);
-      expect(r.safeHtmlUrl, 'https://github.com/Z5GIT/zvpn/releases/tag/v1.0.5');
+      expect(r.safeHtmlUrl, 'https://github.com/Z5GIT/zedvpn/releases/tag/v1.0.5');
     });
 
     test('drafts / prereleases are not stable; junk throws', () {
@@ -119,7 +119,7 @@ void main() {
       (j['assets'] as List).add({
         'name': 'zedvpn-1.0.5-universal.apk',
         'size': 1,
-        'browser_download_url': 'https://github.com/Z5GIT/zvpn/releases/download/v1.0.5/zedvpn-1.0.5-universal.apk',
+        'browser_download_url': 'https://github.com/Z5GIT/zedvpn/releases/download/v1.0.5/zedvpn-1.0.5-universal.apk',
       });
       expect(selectApkAsset(ReleaseInfo.fromJson(j), ['x86'])!.name,
           'zedvpn-1.0.5-universal.apk');
@@ -644,10 +644,10 @@ garbage line
     test('Dart pin == docs/releases/1.0.5.md == Kotlin pin', () {
       final doc = File('docs/releases/1.0.5.md').readAsStringSync();
       expect(doc, contains('Android signing certificate SHA-256 (unchanged since 1.0.4): `$pinnedReleaseSignerSha256`'));
-      final kt = File('android/app/src/main/kotlin/com/chakcaad/zedvpn/update/UpdateChannel.kt')
+      final kt = File('android/app/src/main/kotlin/com/zedvpn/app/update/UpdateChannel.kt')
           .readAsStringSync();
       expect(kt, contains('"$pinnedReleaseSignerSha256"'));
-      expect(pinnedReleaseSignerSha256, startsWith('2E:69:DC:89'));
+      expect(pinnedReleaseSignerSha256, startsWith('63:5B:71:80'));
       expect(pinnedReleaseSignerSha256, endsWith('AD:A7:07'));
       expect(normalizeCertDigest(pinnedReleaseSignerSha256).length, 64);
     });

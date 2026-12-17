@@ -1,28 +1,13 @@
-/// Look-1 hero: the central app logo. Disconnected: the artwork as committed
-/// (correlation 0.997 against the reference frame). Connected: rotated 58°
-/// COUNTER-CLOCKWISE (v4.17 — owner: «آیکون وسط صفحه باید بعد از اتصال ۵۸
-/// درجه به سمت چپ بچرخد در حال حاظر برعکس به سمت راست میچرخد» — the
-/// v4.15 clockwise 57° pose was the wrong DIRECTION; the magnitude now
-/// lands on the owner's 58°).
+/// Zed VPN's home hero mark. The neutral silver mark represents an idle
+/// tunnel; the blue mark appears while the engine is connecting or once the
+/// tunnel is genuinely connected. The original 58° pose is intentionally
+/// removed: it obscured the new folded-Z silhouette.
 ///
-/// v4.15 — owner home round #1 gave the turn its dedicated 600 ms ease curve
-/// («کاملا نرم») — kept (the landing/settle tempo).
-///
-/// CONNECTING (RESTORED, owner round 23: «انیمیشن دکمه اتصال وسط صفحه در
-/// نمای 1 حین تلاش برای اتصال رو چرا حذف کردی؟ برشگردون به حالت قبل، از
-/// انیمیشن Spark Loader ریپو flutterfx_widgets استفاده شده بود») — the
-/// walk's motion language on this look is the SPARK LOADER again: the logo
-/// itself marches in 90° steps, each an easeOutBack swing with a rest
-/// between ([SparkLoaderSpin], the flutterfx `particles-spark-loader`
-/// port). The round-22 stillness decree is reverted for the WALK states
-/// only — the CONNECTED state stays perfectly still (no breathing pulse,
-/// no shimmer: «انیمیشن حاله سبز در حالت اتصال رو کلا حذف کن و فقط پترن
-/// ها باشن» still owns it). When the walk resolves, the logo settles onto
-/// the resting pose by the shortest equivalent turn.
+/// The established Spark Loader remains for real connection progress; it is
+/// never used to imply that a tunnel has connected.
 library;
 
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../../core/app_activity.dart';
 import '../../../core/app_assets.dart';
@@ -46,51 +31,41 @@ class HeroLogo extends StatelessWidget {
   /// [VpnState] — nothing here fakes a walk.
   final bool sparking;
 
-  /// v4.17 pose: 58° to the LEFT (counter-clockwise) on connection —
-  /// Flutter `turns` are clockwise-positive, so LEFT is negative.
-  static const double _connectedTurns = -58 / 360;
-
   @override
   Widget build(BuildContext context) {
     final s = MediaQuery.sizeOf(context).width / AethGeometry.refWidth;
     final size = AethGeometry.heroSize * s;
     final duration = motionDuration(style, MotionDurations.state);
-    final curve = style.curve;
+    final asset = (connected || sparking)
+        ? AppAssets.zedMarkBlue
+        : AppAssets.zedMarkGray;
 
-    // The spark march owns the walk; the landing settles onto the resting
-    // pose (0° ⇄ the v4.17 −58°) by the SHORTEST equivalent turn, and the
-    // gradient tint (round 21's decree) crossfades underneath untouched.
+    // The Zed mark stays upright so its folded-Z silhouette remains legible.
+    // The existing Spark Loader is retained only while the real engine is
+    // walking through connection states.
     return SparkLoaderSpin(
       active: sparking,
       style: style,
-      restTurns: connected ? _connectedTurns : 0.0,
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(end: connected ? 1.0 : 0.0),
+      restTurns: 0.0,
+      child: AnimatedSwitcher(
         duration: duration,
-        curve: curve,
-        builder: (context, t, _) => ShaderMask(
-          blendMode: BlendMode.srcIn,
-          shaderCallback: (bounds) => LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Color.lerp(
-                AethColors.idleStops[0],
-                AethColors.accentStops[0],
-                t,
-              )!,
-              Color.lerp(
-                AethColors.idleStops[1],
-                AethColors.accentStops[1],
-                t,
-              )!,
-            ],
-          ).createShader(bounds),
-          child: SvgPicture.asset(
-            AppAssets.appLogoNeutralWhite,
-            width: size,
-            height: size,
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, animation) => FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.94, end: 1).animate(animation),
+            child: child,
           ),
+        ),
+        child: Image.asset(
+          asset,
+          key: ValueKey(asset),
+          width: size,
+          height: size,
+          fit: BoxFit.contain,
+          filterQuality: FilterQuality.high,
+          gaplessPlayback: true,
         ),
       ),
     );

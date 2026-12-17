@@ -217,7 +217,7 @@ def run_harness(harness, work, *cmd, sandbox=False, xdg_runtime="/run/user/4242"
     env["STUB_SPAWN_LOG"] = spawn_log
     if sandbox:
         env["LD_PRELOAD"] = os.path.join(work, "fakeflatpak.so")
-        env["ZEDVPN_SANDBOX_SENTINEL"] = "must-not-leak"
+        env["Zed VPN_SANDBOX_SENTINEL"] = "must-not-leak"
     else:
         env.pop("LD_PRELOAD", None)
     if env_extra:

@@ -126,7 +126,7 @@ static const char kPolicyXml[] =
     " \"http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd\">\n"
     "<policyconfig>\n"
     "  <vendor>Z5GIT</vendor>\n"
-    "  <vendor_url>https://github.com/Z5GIT/zvpn</vendor_url>\n"
+    "  <vendor_url>https://github.com/Z5GIT/zedvpn</vendor_url>\n"
     "  <action id=\"com.zedvpn.app.tunnel-helper\">\n"
     "    <description>Set up the Zed VPN VPN tunnel</description>\n"
     "    <description xml:lang=\"fa\">راه‌اندازی تونل Zed VPN</description>\n"

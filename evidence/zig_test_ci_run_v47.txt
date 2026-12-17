@@ -1,4 +1,4 @@
-=== Zed VPN v4.7 — zig-test FIRST CI RUN evidence (real execution) ===
+=== AETHONE v4.7 — zig-test FIRST CI RUN evidence (real execution) ===
 
 run_id: 41410063261 (push event, branch ci-bootstrap/v4.4)
 head_sha: 2badf0c9096383a0f5aa704e1ee234dba2e21944 (commit: 'Add zig-test CI job: replicate upstream zeptun linux gate at the frozen pin (v4.7)')
@@ -45,4 +45,4 @@ This is HOST + NAMESPACE CI evidence (runner kernel 7.0.0-1017-azure):
 unit Debug/ReleaseSafe/mobile = host; test-ffi = host; test-netns +
 test-integration = isolated unprivileged user+network namespace with a
 TUN device created inside it (no ambient network). NOT Android execution,
-NOT device evidence, NOT an Zed VPN tunnel test.
+NOT device evidence, NOT an AETHONE tunnel test.

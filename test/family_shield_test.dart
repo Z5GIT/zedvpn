@@ -164,7 +164,7 @@ void main() {
     });
 
     test('every reason code ShieldStatus.kt can emit is covered', () {
-      final kt = File('android/app/src/main/kotlin/com/chakcaad/zedvpn/shield/ShieldStatus.kt').readAsStringSync();
+      final kt = File('android/app/src/main/kotlin/com/zedvpn/app/shield/ShieldStatus.kt').readAsStringSync();
       final codes = {
         for (final m in RegExp(r'(?:r|fatal) \+= "([a-z0-9-]+)').allMatches(kt)) m.group(1)!,
         for (final m in RegExp(r'listOf\("([a-z0-9-]+)"\)').allMatches(kt)) m.group(1)!,
@@ -858,7 +858,7 @@ void main() {
     final sent = {
       for (final m in RegExp(r"(?:call|_raw|_rawOrNull)\('([A-Za-z]+)'").allMatches(dart)) m.group(1)!,
     };
-    const dir = 'android/app/src/main/kotlin/com/chakcaad/zedvpn/shield';
+    const dir = 'android/app/src/main/kotlin/com/zedvpn/app/shield';
     final kotlin = File('$dir/ShieldAdmin.kt').readAsStringSync() + File('$dir/ShieldChannel.kt').readAsStringSync();
     final dispatched = {
       for (final m in RegExp(r'"([A-Za-z]+)"(?:, "[A-Za-z]+")* ->').allMatches(kotlin)) m.group(1)!,

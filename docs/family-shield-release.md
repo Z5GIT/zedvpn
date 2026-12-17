@@ -4,7 +4,7 @@ Phase 1 changed no release behaviour. Phase 2 changes signing (§4) — still no
 
 ## 1. Distribution
 
-* GitHub Releases only (`Z5GIT/zvpn`). No Google Play, so no Play policy constraints
+* GitHub Releases only (`Z5GIT/zedvpn`). No Google Play, so no Play policy constraints
   (`QUERY_ALL_PACKAGES` is still not used) and no Play Services dependency.
 * Artifacts: **arm64-v8a APK** (primary), optional universal APK, `SHA256SUMS.txt`, release notes.
   (CI already produces `zedvpn-arm64-v8a-r<run>.apk`, the universal APK and `SHA256SUMS.txt`.)
@@ -19,7 +19,7 @@ Phase 1 changed no release behaviour. Phase 2 changes signing (§4) — still no
 
 ## 3. Privacy policy
 
-Publish a privacy policy page (suggested: GitHub Pages, e.g. `https://chakcaad.github.io/Zed VPN/privacy`)
+Publish a privacy policy page (suggested: GitHub Pages, e.g. `https://z5git.github.io/Zed VPN/privacy`)
 **before** the first shield release and link it from the release notes. Content: everything is processed
 and stored on the device; aggregated protection counts; domain names only with the parent's opt-in; no
 URLs; nothing sent anywhere; how to delete (clear app data). *(Page not created in phase 1.)*

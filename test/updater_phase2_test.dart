@@ -63,7 +63,7 @@ void main() {
     test('only https:443 on the four GitHub hosts', () {
       bool ok(String u) => isAllowedUpdateHost(Uri.parse(u));
       expect(ok('https://api.github.com/repos/x'), isTrue);
-      expect(ok('https://github.com/Z5GIT/zvpn/releases/download/v1/a.apk'), isTrue);
+      expect(ok('https://github.com/Z5GIT/zedvpn/releases/download/v1/a.apk'), isTrue);
       expect(ok('https://objects.githubusercontent.com/x'), isTrue);
       expect(ok('https://release-assets.githubusercontent.com/x'), isTrue);
       expect(ok('https://GITHUB.com/x'), isTrue);
@@ -94,7 +94,7 @@ void main() {
         (_) => _bytes(200, [1, 2, 3]),
       ];
       final ok = await core.get(
-        Uri.parse('https://github.com/Z5GIT/zvpn/releases/download/v1.0.5/$_apk'),
+        Uri.parse('https://github.com/Z5GIT/zedvpn/releases/download/v1.0.5/$_apk'),
         headers: {'Authorization': 'token x', 'cookie': 'c', 'range': 'bytes=5-'},
       );
       expect(ok.statusCode, 200);
@@ -199,7 +199,7 @@ void main() {
       expect(r.updateAvailable, isFalse, reason: 'equal version → up to date');
     });
 
-    test('this branch: app_meta build 7 == pubspec (versionCode 2007 > 1.0.5 = 2006)', () {
+    test('this branch: app_meta build == pubspec (1.0.6+8: versionCode 2008 > 1.0.5 = 2006)', () {
       final line = File('pubspec.yaml').readAsLinesSync().firstWhere((l) => l.startsWith('version:'));
       expect(line.split(':').last.trim(), '$appVersion+$appBuildNumber');
       expect(2000 + appBuildNumber, greaterThan(2006));
@@ -727,7 +727,7 @@ void main() {
 
   // ------------------------------------------------------- the pin, twice
   test('signing pin: the Dart and Kotlin constants are the same digest', () {
-    final kt = File('android/app/src/main/kotlin/com/chakcaad/zedvpn/update/UpdateChannel.kt')
+    final kt = File('android/app/src/main/kotlin/com/zedvpn/app/update/UpdateChannel.kt')
         .readAsStringSync();
     final m = RegExp(r'const val PINNED_SIGNER_SHA256 =\s*"([0-9A-F:]+)"').firstMatch(kt);
     expect(m, isNotNull);

@@ -38,7 +38,6 @@ import 'hybrid_routing.dart';
 import 'connection_store.dart';
 import 'core_settings.dart';
 import 'durable_prefs_store.dart';
-import '../core/glass_mode.dart';
 import 'egress_locations.dart';
 import 'transport_modes.dart';
 
@@ -78,6 +77,9 @@ abstract final class SettingsKeys {
   static const hybridRules = 'zedvpn.settings.hybridRules.v110';
   static const killSwitch = 'zedvpn.settings.killSwitch';
   static const homeLook = 'zedvpn.settings.homeLook';
+  static const surfaceTheme = 'zedvpn.settings.surfaceTheme';
+  static const glassRefraction = 'zedvpn.settings.glassRefraction';
+  static const glassAnimations = 'zedvpn.settings.glassAnimations';
   static const protocolPickerStyle = 'zedvpn.settings.protocolPickerStyle';
   static const motionStyle = 'zedvpn.settings.motionStyle';
 
@@ -99,9 +101,6 @@ abstract final class SettingsKeys {
 
   /// v4.25 — the master animation kill-switch (default ON).
   static const animationsEnabled = 'zedvpn.settings.animationsEnabled';
-  static const liquidGlassEnabled = 'zedvpn.settings.liquidGlassEnabled';
-  static const glassRefraction = 'zedvpn.settings.glassRefraction';
-  static const glassAnimation = 'zedvpn.settings.glassAnimation';
 
   /// v4.34 — the app theme ('night' | 'light'; v6.1 default light). v4.40:
   /// the RESOLVED mode — the persisted PREFERENCE is [themePick]; this key
@@ -254,6 +253,15 @@ class SettingsPersistence {
       } else if (look == HomeLook.two.name) {
         store.homeLook = HomeLook.two;
       }
+      // Zed surface theme — validated, presentation-only preferences.
+      final surfaceTheme = prefs.get(SettingsKeys.surfaceTheme);
+      store.surfaceTheme = surfaceTheme == SurfaceTheme.glass.name
+          ? SurfaceTheme.glass
+          : SurfaceTheme.classic;
+      final refraction = prefs.get(SettingsKeys.glassRefraction);
+      if (refraction is int) store.glassRefraction = refraction.clamp(0, 100).toInt();
+      final glassMotion = prefs.get(SettingsKeys.glassAnimations);
+      if (glassMotion is bool) store.glassAnimationsEnabled = glassMotion;
       store.protocolPickerStyle = ProtocolPickerStyle.fromName(
         prefs.get(SettingsKeys.protocolPickerStyle),
       );
@@ -303,10 +311,6 @@ class SettingsPersistence {
       if (prefs.containsKey(SettingsKeys.animationsEnabled)) {
         store.animationsEnabled = prefs.getBool(SettingsKeys.animationsEnabled)!;
       }
-      store.liquidGlassEnabled = prefs.getBool(SettingsKeys.liquidGlassEnabled) ?? false;
-      store.glassRefraction = (prefs.getInt(SettingsKeys.glassRefraction) ?? 55).clamp(0, 100).toInt();
-      store.glassAnimation = (prefs.getInt(SettingsKeys.glassAnimation) ?? 55).clamp(0, 100).toInt();
-      GlassModeState.configure(isEnabled: store.liquidGlassEnabled, bend: store.glassRefraction, motion: store.glassAnimation);
       // v4.34 — the app theme (light mode, owner round 10).
       final themeName = prefs.getString(SettingsKeys.themeMode);
       if (themeName == AethThemeMode.night.name) {
@@ -548,6 +552,9 @@ class SettingsPersistence {
       );
       await prefs.setBool(SettingsKeys.killSwitch, store.killSwitch);
       await prefs.setString(SettingsKeys.homeLook, store.homeLook.name);
+      await prefs.setString(SettingsKeys.surfaceTheme, store.surfaceTheme.name);
+      await prefs.setInt(SettingsKeys.glassRefraction, store.glassRefraction);
+      await prefs.setBool(SettingsKeys.glassAnimations, store.glassAnimationsEnabled);
       await prefs.setString(
         SettingsKeys.protocolPickerStyle,
         store.protocolPickerStyle.name,
@@ -569,9 +576,6 @@ class SettingsPersistence {
         SettingsKeys.animationsEnabled,
         store.animationsEnabled,
       );
-      await prefs.setBool(SettingsKeys.liquidGlassEnabled, store.liquidGlassEnabled);
-      await prefs.setInt(SettingsKeys.glassRefraction, store.glassRefraction);
-      await prefs.setInt(SettingsKeys.glassAnimation, store.glassAnimation);
       // v4.34 — the app theme rides every snapshot (v4.40: the RESOLVED
       // mode + the pick that owns it).
       await prefs.setString(

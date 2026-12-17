@@ -8,7 +8,7 @@ Version: __VERSION__
 Release: 1
 Summary: Cross-platform VPN client (MASQUE, WireGuard, VLESS-WS, Tor, Psiphon)
 License: AGPL-3.0-only
-URL: https://github.com/Z5GIT/zvpn
+URL: https://github.com/Z5GIT/zedvpn
 Packager: Zed VPN Project <zedvpn@users.noreply.github.com>
 AutoReqProv: no
 Requires: gtk3

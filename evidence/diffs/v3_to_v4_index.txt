@@ -1,4 +1,4 @@
-Zed VPN — v3 → v4 diff index (employer fixes #1..#5)
+AETHONE — v3 → v4 diff index (employer fixes #1..#5)
 Date: 2026-10-31T15:09:08Z
 
 Code/config diffs (this directory):

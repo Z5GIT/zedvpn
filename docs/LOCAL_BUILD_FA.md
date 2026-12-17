@@ -71,7 +71,7 @@ flutter doctor
 ## ۲) گرفتن سورس و تنظیم اولیه
 
 ```bash
-git clone https://github.com/Z5GIT/zvpn.git zedvpn
+git clone https://github.com/Z5GIT/zedvpn.git zedvpn
 cd zedvpn
 git checkout ci-bootstrap/v4.4        # شاخهٔ فعال
 flutter pub get

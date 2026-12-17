@@ -17,7 +17,6 @@ import 'package:flutter/material.dart';
 import '../core/app_assets.dart';
 import '../core/accent.dart';
 import '../core/app_theme.dart';
-import '../core/glass_mode.dart';
 import '../core/motion.dart';
 import 'connection_state.dart';
 import 'core_settings.dart';
@@ -33,6 +32,9 @@ import 'transport_modes.dart';
 /// The two selectable home-screen looks (owner: identical logic, different
 /// layout — report §11.2).
 enum HomeLook { one, two }
+
+/// Optional UI-only surface treatment. Does not affect VPN engines.
+enum SurfaceTheme { classic, glass }
 
 /// Owner round 25 (item 7) — the protocol picker's layout: [tiles] is the
 /// standing 2-column compact tile grid (default); [gallery] the
@@ -582,7 +584,7 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
       setNat64ExitCode(code);
       return;
     }
-    if (effective == ProtocolId.masque) {
+    if (usesHandshakeWheel(effective)) {
       if (masqueWheelLock != MasqueWheelLock.none) return;
       setHandshakeViaCountry(code);
       return;
@@ -609,7 +611,7 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
   String get wheelAnchorCode {
     final effective = effectiveProtocol;
     if (effective == ProtocolId.gool) return nat64WheelCode(coreSettings.nat64Exit);
-    if (effective == ProtocolId.masque &&
+    if (usesHandshakeWheel(effective) &&
         masqueWheelLock == MasqueWheelLock.none) {
       return coreSettings.handshakeViaCountry.toLowerCase();
     }
@@ -625,9 +627,18 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
   /// (v4.15 #3 hide rule).
   bool get wheelSelectable => switch (effectiveProtocol) {
         ProtocolId.gool => true,
-        ProtocolId.masque => masqueWheelLock == MasqueWheelLock.none,
+        ProtocolId.masque ||
+        ProtocolId.mim => masqueWheelLock == MasqueWheelLock.none,
         final id => LocationWheelPolicy.selectable(id),
       };
+
+  /// Owner round (2026-12-14): MIM runs the same HTTP/3 MASQUE hop, and the
+  /// core honours `--handshake-via` there too (see
+  /// [AetherArguments.handshakeViaValue]), so its home wheel follows
+  /// MASQUE's rule exactly: selectable only with HTTP/2 OFF and «handshake
+  /// via» = country; locked with HTTP/2 on, «via» off, or a custom proxy.
+  static bool usesHandshakeWheel(ProtocolId id) =>
+      id == ProtocolId.masque || id == ProtocolId.mim;
 
   /// Aether 2.5.0 — why the home wheel is locked for MASQUE: the wheel
   /// picks the `--handshake-via` region, which the core honours only on
@@ -684,7 +695,7 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
   List<String>? get wheelAllowedCodes {
     final effective = effectiveProtocol;
     if (effective == ProtocolId.gool) return nat64WheelCodes;
-    if (effective == ProtocolId.masque &&
+    if (usesHandshakeWheel(effective) &&
         masqueWheelLock == MasqueWheelLock.none) {
       return handshakeCountryCodes;
     }
@@ -799,6 +810,30 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
   }
 
   HomeLook homeLook = HomeLook.one;
+
+  /// Zed appearance preferences. Purely visual; never read by connection code.
+  SurfaceTheme surfaceTheme = SurfaceTheme.classic;
+  int glassRefraction = 45; // 0..100 percent
+  bool glassAnimationsEnabled = true;
+
+  void setSurfaceTheme(SurfaceTheme value) {
+    if (surfaceTheme == value) return;
+    surfaceTheme = value;
+    notifyListeners();
+  }
+
+  void setGlassRefraction(int value) {
+    final next = value.clamp(0, 100).toInt();
+    if (glassRefraction == next) return;
+    glassRefraction = next;
+    notifyListeners();
+  }
+
+  void setGlassAnimationsEnabled(bool value) {
+    if (glassAnimationsEnabled == value) return;
+    glassAnimationsEnabled = value;
+    notifyListeners();
+  }
   /// Round 27 — the fresh-install (and corrupt-value) default is Dynamic
   /// (پویا); a saved pick is restored untouched.
   MotionStyle animationStyle = MotionStyle.dynamic;
@@ -818,34 +853,6 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
   /// [MotionStyle.off] regardless of the picked style (the pick itself
   /// stays remembered — flipping the switch back restores it).
   bool animationsEnabled = true;
-
-  /// Zed VPN Liquid Glass appearance controls; visual-only preferences.
-  bool liquidGlassEnabled = false;
-  int glassRefraction = 55;
-  int glassAnimation = 55;
-
-  void setLiquidGlassEnabled(bool on) {
-    if (liquidGlassEnabled == on) return;
-    liquidGlassEnabled = on;
-    GlassModeState.configure(isEnabled: liquidGlassEnabled, bend: glassRefraction, motion: glassAnimation);
-    notifyListeners();
-  }
-
-  void setGlassRefraction(int value) {
-    final next = value.clamp(0, 100).toInt();
-    if (glassRefraction == next) return;
-    glassRefraction = next;
-    GlassModeState.configure(isEnabled: liquidGlassEnabled, bend: glassRefraction, motion: glassAnimation);
-    notifyListeners();
-  }
-
-  void setGlassAnimation(int value) {
-    final next = value.clamp(0, 100).toInt();
-    if (glassAnimation == next) return;
-    glassAnimation = next;
-    GlassModeState.configure(isEnabled: liquidGlassEnabled, bend: glassRefraction, motion: glassAnimation);
-    notifyListeners();
-  }
 
   void setAnimationsEnabled(bool on) {
     if (animationsEnabled == on) return;
@@ -1009,13 +1016,12 @@ class ConnectionStore extends ChangeNotifier implements EngineConfigSource {
     // r33 — the factory language / mode follow the fresh-install defaults.
     appLocale = 'fa';
     homeLook = HomeLook.one;
+    surfaceTheme = SurfaceTheme.classic;
+    glassRefraction = 45;
+    glassAnimationsEnabled = true;
     protocolPickerStyle = ProtocolPickerStyle.tiles;
     animationStyle = MotionStyle.dynamic;
     animationsEnabled = true;
-    liquidGlassEnabled = false;
-    glassRefraction = 55;
-    glassAnimation = 55;
-    GlassModeState.configure(isEnabled: false, bend: 55, motion: 55);
     themePick = AethThemePick.light;
     themeMode = AethThemeMode.light;
     accent = AethAccent.brandDefault;

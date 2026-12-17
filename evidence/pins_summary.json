@@ -1,5 +1,5 @@
 {
-  "document": "Zed VPN Phase-2 — verified pins & evidence summary (report v3, bundle v3)",
+  "document": "AETHONE Phase-2 — verified pins & evidence summary (report v3, bundle v3)",
   "generated": "2026-10-31",
   "verification_method": "commit existence proven by `git clone --filter=blob:none` + `git checkout <sha>` (REST API returns 403 from the analysis network); raw file evidence fetched from raw.githubusercontent.com at the exact SHA; tool versions verified against official sources (developer.android.com, services.gradle.org, blog.rust-lang.org, go.dev, ziglang.org, crates.io, api.adoptium.net).",
   "source_pins": {
@@ -25,7 +25,7 @@
       "existence": "VERIFIED (git checkout)",
       "upstream_base": "83aa73b9b982e7421e00117f5b0c5aceb5dda452 (VERIFIED ancestor: merge-base --is-ancestor succeeded)",
       "diff_vs_base": "8 files, +566/-3: noise.go(+239), noise_test.go(+240), parameters.go(+2), quic.go(+5), quic_test.go(+25), config.go(+5), tunnel.go(+15), tunnel_noise_test.go(+38)",
-      "note": "Aether's own psiphon-build.sh pins 83aa73b on branch shirokhorshid; Zed VPN deviates deliberately to 2956a96 per employer decision N1"
+      "note": "Aether's own psiphon-build.sh pins 83aa73b on branch shirokhorshid; AETHONE deviates deliberately to 2956a96 per employer decision N1"
     },
     "lyrebird": {
       "repository": "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird",
@@ -209,7 +209,7 @@
       "Bundle v3: raw tag->SHA proof for all 6 tag-pinned GitHub Actions (lightweight tags; nttld/setup-ndk annotated tag dereferenced to commit); dtolnay/rust-toolchain b725eda = current stable HEAD, NOT in master history, only ref = moving stable branch, durable alternative d124f86 (1.99.1 branch); RELRO two-case analysis per the official Android doc — aether arm64+x86_64 official binaries are own-LOAD -> PASS (v2 FAILs were false positives); inspect_elf.sh v3 executed over the real official v2.4.0 files (9 artifacts, verdict PASS_WITH_WARNINGS: 2 x86_64 Go execs below 16KB, runtime NOT TESTED)"
     ],
     "BLOCKED": [
-      "CI execution of native-ci.yml — requires pushing to the Zed VPN repository (no repository access in the analysis environment)",
+      "CI execution of native-ci.yml — requires pushing to the AETHONE repository (no repository access in the analysis environment)",
       "Psiphon official PropagationChannelId/SponsorId for public release (N6)",
       "N8 full upgrade-gate text — truncated in transmission; employer re-confirmation requested",
       "Real-device test execution (no Android device in the analysis environment; N2 forbids emulator substitution)",
@@ -305,7 +305,7 @@
       "build_native.sh v3: zeptun ndk-build intermediates moved OUT of the uploaded artifact tree ($SRC_CACHE/zeptun-build.tmp, wiped before/after; whitelist guard = exactly 6 expected outputs + manifest.json). The two remaining || true (ZIG resolution, go version -m) converted to explicit fail-closed checks — zero || true in the script (v2 claimed this while two remained).",
       "GitHub Actions pins: raw git ls-remote tag->SHA proof recorded for all 6 tag-pinned actions (evidence/actions_pins_raw_evidence.txt); dtolnay/rust-toolchain b725eda verified as current stable branch HEAD with durability analysis (NOT in master history; only ref containing it is the MOVING stable branch; durable alternative d124f86 = refs/heads/1.99.1, behaviorally identical with explicit toolchain: 1.99.1 input). NO pin changed — freeze directive respected; durability registered as WARN/NEEDS-REVIEW.",
       "inspect_elf.sh v3 hygiene check: intermediate build products inside an inspected tree are a hard failure in CI mode.",
-      "Validation v3: bash -n, YAML parse, JSON parse (jq), actionlint 1.7.7, artifact-flow simulation with independent per-ABI artifacts, v3 inspection executed over the real official v2.4.0 files. Upstream-artifact inspection is reported as EVIDENCE, never as a real Zed VPN build."
+      "Validation v3: bash -n, YAML parse, JSON parse (jq), actionlint 1.7.7, artifact-flow simulation with independent per-ABI artifacts, v3 inspection executed over the real official v2.4.0 files. Upstream-artifact inspection is reported as EVIDENCE, never as a real AETHONE build."
     ]
   },
   "bundle_v4_changes": [

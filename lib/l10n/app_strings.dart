@@ -23,6 +23,7 @@ part 'app_strings_aether250.dart';
 part 'app_strings_iape.dart';
 part 'app_strings_updater.dart';
 part 'app_strings_sni2.dart';
+part 'app_strings_sni3.dart';
 
 class AppStrings {
   const AppStrings._(this._v);
@@ -290,6 +291,9 @@ class AppStrings {
   String get betaStage => _v['betaStage']!;
   String get telegramRow => _v['telegramRow']!;
   String get githubRow => _v['githubRow']!;
+
+  /// v1.0.0 (round 18) — the Instagram link row (the About card).
+  String get instagramRow => _v['instagramRow']!;
   String get secNotifications => _v['secNotifications']!;
   String get notificationsComing => _v['notificationsComing']!;
 
@@ -389,6 +393,12 @@ class AppStrings {
 
   // appearance page
   String get secHomeLook => _v['secHomeLook']!;
+  String get secSurfaceTheme => _v['secSurfaceTheme']!;
+  String get surfaceThemeClassic => _v['surfaceThemeClassic']!;
+  String get surfaceThemeGlass => _v['surfaceThemeGlass']!;
+  String get glassRefraction => _v['glassRefraction']!;
+  String get glassAnimations => _v['glassAnimations']!;
+  String get glassAnimationsDesc => _v['glassAnimationsDesc']!;
   String get lookOne => _v['lookOne']!;
   String get lookTwo => _v['lookTwo']!;
 
@@ -454,10 +464,6 @@ class AppStrings {
   String get motionMinimal => _v['motionMinimal']!;
   String get animationsOffTitle => _v['animationsOffTitle']!;
   String get animationsOffDesc => _v['animationsOffDesc']!;
-  String get liquidGlass => _v['liquidGlass']!;
-  String get glassRefraction => _v['glassRefraction']!;
-  String get glassAnimation => _v['glassAnimation']!;
-  String get glassPercent => _v['glassPercent']!;
 
   // security page
   String get secKillSwitch => _v['secKillSwitch']!;
@@ -654,6 +660,7 @@ class AppStrings {
       ..._coreFa,
       ..._a250Fa,
       ..._sni2Fa,
+      ..._sni3Fa,
       ..._iapeFa,
       ..._polishFa,
       ..._updFa,
@@ -894,6 +901,7 @@ class AppStrings {
       'betaStage': 'آزمایشی',
       'telegramRow': 'کانال تلگرام',
       'githubRow': 'مخزن گیت‌هاب',
+      'instagramRow': 'اینستاگرام',
       'secNotifications': 'اعلان و رویداد',
       'notificationsComing': 'اعلان اندروید هنگام اتصال نمایش داده می‌شود و دکمهٔ «قطع اتصال» همان‌جا در دسترس است؛ در دسکتاپ از منوی آیکون سینی سیستم قطع و وصل کنید.',
       'notificationsRow': 'اعلان اتصال',
@@ -963,13 +971,15 @@ class AppStrings {
       'langSystem': 'همراه سیستم',
       'langDesc': 'زبان رابط کاربری — پیش‌فرض فارسی',
       'secHomeLook': 'نمای صفحهٔ اصلی',
+      'secSurfaceTheme': 'ظاهر و تم',
+      'surfaceThemeClassic': 'پیش‌فرض',
+      'surfaceThemeGlass': 'شیشه‌ای',
+      'glassRefraction': 'شدت شکست نور',
+      'glassAnimations': 'انیمیشن شیشه‌ای',
+      'glassAnimationsDesc': 'حرکت و گذار نرم جلوه‌های شیشه‌ای',
       'lookOne': 'نمای ۱',
       'lookTwo': 'نمای ۲',
       'secMotion': 'انیمیشن',
-      'liquidGlass': 'حالت شیشه‌ای',
-      'glassRefraction': 'درصد شکست نور',
-      'glassAnimation': 'شدت انیمیشن شیشه‌ای',
-      'glassPercent': '{n}٪',
       'motionStandard': 'استاندارد',
       'motionSmooth': 'نرم',
       'motionDynamic': 'پویا',
@@ -1086,6 +1096,7 @@ class AppStrings {
       ..._coreEn,
       ..._a250En,
       ..._sni2En,
+      ..._sni3En,
       ..._iapeEn,
       ..._polishEn,
       ..._updEn,
@@ -1312,6 +1323,7 @@ class AppStrings {
       'betaStage': 'Beta',
       'telegramRow': 'Telegram channel',
       'githubRow': 'GitHub repository',
+      'instagramRow': 'Instagram',
       'secNotifications': 'Notifications & events',
       'notificationsComing':
           "While connected, Android's notification carries a Disconnect action right on it; on the desktop the system-tray menu toggles the connection.",
@@ -1382,13 +1394,15 @@ class AppStrings {
       'langSystem': 'Follow system',
       'langDesc': 'The interface language — Persian by default',
       'secHomeLook': 'Home screen look',
+      'secSurfaceTheme': 'Appearance & theme',
+      'surfaceThemeClassic': 'Default',
+      'surfaceThemeGlass': 'Glass',
+      'glassRefraction': 'Refraction strength',
+      'glassAnimations': 'Glass animations',
+      'glassAnimationsDesc': 'Animate transitions of glass surfaces',
       'lookOne': 'Look 1',
       'lookTwo': 'Look 2',
       'secMotion': 'Animation',
-      'liquidGlass': 'Liquid Glass',
-      'glassRefraction': 'Light refraction',
-      'glassAnimation': 'Glass animation intensity',
-      'glassPercent': '{n}%',
       'motionStandard': 'Standard',
       'motionSmooth': 'Smooth',
       'motionDynamic': 'Dynamic',
@@ -1505,6 +1519,7 @@ class AppStrings {
       ..._coreRu,
       ..._a250Ru,
       ..._sni2Ru,
+      ..._sni3Ru,
       ..._iapeRu,
       ..._polishRu,
       ..._updRu,
@@ -1728,6 +1743,7 @@ class AppStrings {
       'betaStage': 'Бета-версия',
       'telegramRow': 'Канал Telegram',
       'githubRow': 'Репозиторий GitHub',
+      'instagramRow': 'Instagram',
       'secNotifications': 'Уведомления и события',
       'notificationsComing': 'Во время подключения уведомление Android несёт действие «Отключить» прямо в себе; на десктопе соединением управляет меню значка в трее.',
       'notificationsRow': 'Уведомление о подключении',
@@ -1797,13 +1813,15 @@ class AppStrings {
       'langSystem': 'Как в системе',
       'langDesc': 'Язык интерфейса — по умолчанию персидский',
       'secHomeLook': 'Вид главного экрана',
+      'secSurfaceTheme': 'Внешний вид и тема',
+      'surfaceThemeClassic': 'По умолчанию',
+      'surfaceThemeGlass': 'Стекло',
+      'glassRefraction': 'Сила преломления',
+      'glassAnimations': 'Анимация стекла',
+      'glassAnimationsDesc': 'Плавные переходы стеклянных поверхностей',
       'lookOne': 'Вид 1',
       'lookTwo': 'Вид 2',
       'secMotion': 'Анимация',
-      'liquidGlass': 'Стеклянный режим',
-      'glassRefraction': 'Преломление света',
-      'glassAnimation': 'Интенсивность анимации стекла',
-      'glassPercent': '{n}%',
       'motionStandard': 'Стандартная',
       'motionSmooth': 'Плавная',
       'motionDynamic': 'Динамичная',
@@ -1920,6 +1938,7 @@ class AppStrings {
       ..._coreZh,
       ..._a250Zh,
       ..._sni2Zh,
+      ..._sni3Zh,
       ..._iapeZh,
       ..._polishZh,
       ..._updZh,
@@ -2143,6 +2162,7 @@ class AppStrings {
       'betaStage': '测试版',
       'telegramRow': 'Telegram 频道',
       'githubRow': 'GitHub 仓库',
+      'instagramRow': 'Instagram',
       'secNotifications': '通知与事件',
       'notificationsComing': '连接时，Android 通知栏内即带有「断开连接」按钮；桌面端可通过系统托盘菜单切换连接。',
       'notificationsRow': '连接通知',
@@ -2212,13 +2232,15 @@ class AppStrings {
       'langSystem': '跟随系统',
       'langDesc': '界面语言 — 默认波斯语',
       'secHomeLook': '主屏样式',
+      'secSurfaceTheme': '外观与主题',
+      'surfaceThemeClassic': '默认',
+      'surfaceThemeGlass': '玻璃',
+      'glassRefraction': '折射强度',
+      'glassAnimations': '玻璃动画',
+      'glassAnimationsDesc': '玻璃表面的平滑过渡动画',
       'lookOne': '样式一',
       'lookTwo': '样式二',
       'secMotion': '动画',
-      'liquidGlass': '玻璃效果',
-      'glassRefraction': '光线折射',
-      'glassAnimation': '玻璃动画强度',
-      'glassPercent': '{n}%',
       'motionStandard': '标准',
       'motionSmooth': '柔和',
       'motionDynamic': '动感',
@@ -2341,6 +2363,7 @@ class AppStrings {
       ..._coreTk,
       ..._a250Tk,
       ..._sni2Tk,
+      ..._sni3Tk,
       ..._iapeTk,
       ..._polishTk,
       ..._updTk,
@@ -2568,6 +2591,7 @@ class AppStrings {
       'betaStage': 'Beta',
       'telegramRow': 'Telegram kanaly',
       'githubRow': 'GitHub repozitoriýasy',
+      'instagramRow': 'Instagram',
       'secNotifications': 'Bildirişler we wakalar',
       'notificationsComing': 'Birikdirilen wagty Android-iň bildirişinda «Birikmegi kes» düwmesi bar; iş stolynda sistema treý menyusy birikmäni dolandyrýar.',
       'notificationsRow': 'Birikme bildirişi',
@@ -2637,13 +2661,15 @@ class AppStrings {
       'langSystem': 'Sistemany yzla',
       'langDesc': 'Interfeýs dili — defaultda pars dili',
       'secHomeLook': 'Esasy ekranyň görnüşi',
+      'secSurfaceTheme': 'Daşky görnüş we tema',
+      'surfaceThemeClassic': 'Deslapky',
+      'surfaceThemeGlass': 'Aýna',
+      'glassRefraction': 'Döwülme güýji',
+      'glassAnimations': 'Aýna animasiýasy',
+      'glassAnimationsDesc': 'Aýna ýüzleriniň ýumşak geçişleri',
       'lookOne': 'Görnüş 1',
       'lookTwo': 'Görnüş 2',
       'secMotion': 'Animasiýa',
-      'liquidGlass': 'Aýna görnüşi',
-      'glassRefraction': 'Ýagtylygyň döwülmegi',
-      'glassAnimation': 'Aýna animasiýasynyň güýji',
-      'glassPercent': '{n}%',
       'motionStandard': 'Standart',
       'motionSmooth': 'Ýumşak',
       'motionDynamic': 'Dinamiki',

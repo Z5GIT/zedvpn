@@ -1,6 +1,5 @@
-/// Home top bar: settings icon tile (START side — visual right in RTL), the
-/// Zed VPN wordmark centered with the real brand mark (آیکون اپ/2.svg)
-/// BEHIND it, theme-toggle tile (END side — visual left in RTL).
+/// Zed VPN home header: settings tile, the ZED VPN wordmark with the new
+/// folded-Z brand mark, and the theme-toggle tile. The layout remains RTL-safe.
 ///
 /// v4.11 (owner defect reports #7 + #14):
 ///   * #7 — both top icons sit on the owner Figma «Rectangle 9» tile:
@@ -21,6 +20,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../../connection/connection_store.dart';
 import '../../../core/app_assets.dart';
 import '../../../core/design_tokens.dart';
+import '../../../core/zed_glass_surface.dart';
 import '../../shared/brand_lockup.dart';
 import '../../shared/theme_toggle_tile.dart';
 
@@ -49,6 +49,7 @@ class HomeTopBar extends StatelessWidget {
               iconSize: AethGeometry.topTileIcon * s,
               semanticLabel: 'Settings',
               onTap: onSettings,
+              store: store,
             ),
             const Spacer(),
             // v5.3 — NOT const (deliberate): a canonicalized const child is
@@ -61,11 +62,17 @@ class HomeTopBar extends StatelessWidget {
             // ignore: prefer_const_constructors
             AethBrandLockup(),
             const Spacer(),
-            ThemeToggleTile(
-              store: store,
-              size: tile,
-              iconSize: AethGeometry.topTileIcon * s,
-              tileKey: const ValueKey('home-theme-toggle'),
+            ZedGlassSurface(
+              enabled: store.surfaceTheme == SurfaceTheme.glass,
+              refraction: store.glassRefraction,
+              animate: store.glassAnimationsEnabled && store.animationsEnabled,
+              radius: AethGeometry.topTileRadius * s,
+              child: ThemeToggleTile(
+                store: store,
+                size: tile,
+                iconSize: AethGeometry.topTileIcon * s,
+                tileKey: const ValueKey('home-theme-toggle'),
+              ),
             ),
           ],
         ),
@@ -83,8 +90,10 @@ class _IconTile extends StatelessWidget {
     required this.iconSize,
     required this.semanticLabel,
     this.onTap,
+    required this.store,
   });
 
+  final ConnectionStore store;
   final String asset;
   final double size;
   final double iconSize;
@@ -100,22 +109,36 @@ class _IconTile extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: AethColors.topTile,
-            borderRadius: BorderRadius.circular(AethGeometry.topTileRadius * s),
-            // Owner: the round top buttons carry NO shadow, light or night.
-          ),
-          child: Center(
-            child: SvgPicture.asset(
-              asset,
-              width: iconSize,
-              height: iconSize,
-              colorFilter: ColorFilter.mode(
-                AethColors.textPrimary,
-                BlendMode.srcIn,
+        child: ZedGlassSurface(
+          enabled: store.surfaceTheme == SurfaceTheme.glass,
+          refraction: store.glassRefraction,
+          animate: store.glassAnimationsEnabled && store.animationsEnabled,
+          radius: AethGeometry.topTileRadius * s,
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              // The default branch remains pixel-identical to the source UI.
+              color: store.surfaceTheme == SurfaceTheme.glass
+                  ? Colors.transparent
+                  : AethColors.topTile,
+              borderRadius: BorderRadius.circular(AethGeometry.topTileRadius * s),
+              border: store.surfaceTheme == SurfaceTheme.glass
+                  ? Border.all(
+                      color: AethColors.hairline.withValues(alpha: 0.35),
+                      width: 0.8,
+                    )
+                  : null,
+            ),
+            child: Center(
+              child: SvgPicture.asset(
+                asset,
+                width: iconSize,
+                height: iconSize,
+                colorFilter: ColorFilter.mode(
+                  AethColors.textPrimary,
+                  BlendMode.srcIn,
+                ),
               ),
             ),
           ),

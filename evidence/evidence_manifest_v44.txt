@@ -1,8 +1,8 @@
-=== Zed VPN v4.4 — sha256 of every file in this package ===
+=== AETHONE v4.4 — sha256 of every file in this package ===
 
 Note (v4.4 fix): this manifest deliberately does NOT contain a hash of itself.
 Its own final SHA256 is recorded ONLY in the external verification file
-ZEDVPN_Phase2_CI_Artifacts_v4_4_zip_verification.txt delivered next to the ZIP.
+AETHONE_Phase2_CI_Artifacts_v4_4_zip_verification.txt delivered next to the ZIP.
 
 8ad3ed0bbea0d21258b1649a7a5120fb98d603a5bce76b64101fde1856a14466  .github/workflows/native-ci.yml
 9c11d7318c9d05b96adcd90dd077ff6e9093114d5938fa113ad8568e2c0fa21b  README.md

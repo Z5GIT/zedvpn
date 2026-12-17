@@ -1,9 +1,9 @@
-name: zed_vpn
+name: zedvpn
 description: >-
   Zed VPN — cross-platform VPN client. Flutter UI layer; network engines are
   Aether (Rust, WARP client) and zeptun (Zig, userspace TUN router).
 publish_to: none
-version: 1.0.5+7
+version: 1.0.6+8
 
 environment:
   sdk: ^3.13.0
@@ -16,11 +16,16 @@ dependencies:
   # SVG rendering for the ZIP-provided asset set (mandatory: the owner requires
   # the exact SVGs from the design package — no generic icon packs).
   flutter_svg: 2.3.2
+  # Optional Liquid Glass surfaces for selected controls only.
+  glisse_flutter:
+    git:
+      url: https://github.com/devilAPI/glisse-flutter.git
+      ref: eeb4a5c35b886802cfedbe4b55f5c279468bad7c
   # ---- M2 (engine wiring) ----
   # Native allocations for the Aether C API (malloc/Utf8 helpers). Pure
   # Dart; pinned to the version already vendored in the toolchain cache.
   ffi: 2.2.0
-  # Telegram channel link (t.me/z_index_net) — owner-specified behavior of the
+  # Telegram channel link (t.me/zedvpn_ir) — Zed support channel.
   # top-bar info button (decision D1, option A).
   url_launcher: 6.3.3
   # ---- v4.19 (#8 settings persistence) ----
@@ -160,6 +165,7 @@ flutter:
     # v1.0.0 (round 18) — the About-card link rows: Send 3 (Telegram) +
     # Instagram (the owner-named glyphs).
     - assets/icons/send-3.svg
+    - assets/icons/instagram.svg
     # --- v4.11 (owner defect reports #2/#4/#12): the connect button icon,
     # the speed-test icon and the protocol-card chevron are the set's own
     # Off.svg / Activity 4.svg / Right 2.svg ---
@@ -194,6 +200,8 @@ flutter:
     - assets/brand/github.svg
     # UI polish 12-11 r2 — the app icon itself (the splash centre).
     - assets/brand/app_icon.png
+    - assets/brand/zed-mark-blue.png
+    - assets/brand/zed-mark-gray.png
     # --- v4.15 (owner settings round #1/#7/#8): the owner named the REAL
     # set icons for the settings page — Security Safe.svg (security card),
     # Menu Fries.svg (وضعیت پیکربندی heading), Situation 1.svg (آدرس هسته

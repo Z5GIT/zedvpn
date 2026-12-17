@@ -1,6 +1,6 @@
 ﻿; *** Inno Setup version 6.5.0+ Turkmen messages ***
 ;
-; Zed VPN (round 32): written for this project — there is no official or
+; AETHONE (round 32): written for this project — there is no official or
 ; user-contributed Turkmen translation of Inno Setup. Based on the English
 ; Default.isl of Inno Setup 6.7.1 (jrsoftware/issrc tag is-6_7_1), every
 ; message translated to Turkmen (Latin script). Same licence as Inno

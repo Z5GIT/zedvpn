@@ -1,4 +1,4 @@
-=== Zed VPN v4.3 — sections where the pinned source gives NO or INSUFFICIENT evidence ===
+=== AETHONE v4.3 — sections where the pinned source gives NO or INSUFFICIENT evidence ===
 
 Principle: a capability is claimed only where the pinned source witnesses it.
 The following matrix areas have no witness (or only a UI/plan witness) in

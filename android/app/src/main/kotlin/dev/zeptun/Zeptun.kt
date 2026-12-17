@@ -49,7 +49,10 @@ object Zeptun {
     @JvmStatic
     fun revalidate(proto: Int, family: Int, src: ByteArray, sport: Int, dst: ByteArray, dport: Int, name: String?, shield: Int): Int =
         try {
-            com.zedvpn.app.shield.FamilyShield.revalidate(proto, src, sport, dst, dport, name, shield)
+            val v = com.zedvpn.app.shield.FamilyShield.revalidate(proto, src, sport, dst, dport, name, shield)
+            // Smart Data Manager: abort the open flows of an app that just
+            // went over a Block quota (shield verdict first, unchanged).
+            if (v != 0) v else runCatching { com.zedvpn.app.datamanager.QuotaGuard.revalidate(proto, src, sport, dst, dport) }.getOrDefault(0)
         } catch (_: Throwable) {
             0
         }
@@ -62,6 +65,18 @@ object Zeptun {
     fun meter(proto: Int, family: Int, src: ByteArray, sport: Int, dst: ByteArray, dport: Int, route: Int, up: Long, down: Long, closed: Boolean) {
         try {
             com.zedvpn.app.analytics.TrafficMeter.onMeter(proto, src, sport, dst, dport, route, up, down, closed)
+        } catch (_: Throwable) {
+        }
+        // Smart Data Manager: the per-app, per-network meter (on-time
+        // alerts, Mobile / Wi-Fi limits without Usage Access)
+        try {
+            com.zedvpn.app.datamanager.AppMeter.onMeter(proto, src, sport, dst, dport, up, down, closed)
+        } catch (_: Throwable) {
+        }
+        // Smart Data Manager: a closed TCP flow leaves the owner table
+        // (cheap no-op unless a Block rule is armed).
+        if (closed) try {
+            com.zedvpn.app.datamanager.QuotaGuard.onFlowClosed(proto, src, sport, dst, dport)
         } catch (_: Throwable) {
         }
     }

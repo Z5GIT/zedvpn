@@ -22,7 +22,7 @@ namespace {
 // r31 — an app-unique class name: the single-instance hand-off finds the
 // running window by it (the stock FLUTTER_RUNNER_WIN32_WINDOW is shared by
 // every Flutter app on the machine).
-constexpr const wchar_t kWindowClassName[] = L"ZEDVPN_MAIN_WINDOW";
+constexpr const wchar_t kWindowClassName[] = L"Zed VPN_MAIN_WINDOW";
 
 // r31 — the design aspect, the 88 % work-area cap and the 300x560 minimum
 // live in window_chrome_windows.cpp since r32: the window has no native

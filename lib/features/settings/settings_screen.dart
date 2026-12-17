@@ -28,10 +28,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../analytics/traffic_client.dart';
-import '../../analytics/traffic_strings.dart';
+import '../../datamanager/dm_strings.dart';
 import '../../connection/connection_state.dart';
 import '../../connection/connection_store.dart';
 import '../../connection/core_log.dart';
+import '../../connection/hybrid_app_selection.dart';
 import '../../connection/transport_modes.dart';
 import '../../core/app_activity.dart';
 import '../../core/app_assets.dart';
@@ -41,7 +42,9 @@ import '../../core/country_names.dart';
 import '../../core/design_tokens.dart';
 import '../../core/motion.dart';
 import '../../core/motion_widgets.dart';
+import '../../core/visible_periodic.dart';
 import '../../l10n/app_strings.dart';
+import '../../l10n/hybrid_ux_strings.dart';
 import '../../shield/shield_client.dart';
 import '../analytics/traffic_analytics_page.dart';
 import '../shield/family_shield_page.dart';
@@ -709,10 +712,12 @@ class _CategoryList extends StatelessWidget {
     final mode = store.connectionMode == ConnectionMode.tunnel
         ? t.modeTunnel
         : t.modeProxy;
-    final rules = store.hybridRules.values
-        .expand((l) => l)
-        .where((r) => r.enabled)
-        .length;
+    // Hybrid routing: the ACTIVE protocol's chosen apps, earlier-version
+    // rules and website / IP rules, each counted apart (not a total of
+    // every enabled rule of every protocol).
+    final hybrid = HybridUxStrings.of(context).settingsSummary(
+      HybridAppSelection.summaryOf(store.selectedProtocol, store.hybridRulesFor),
+    );
     final theme = switch (store.themePick) {
       AethThemePick.night => t.themePickNight,
       AethThemePick.light => t.themePickLight,
@@ -740,7 +745,7 @@ class _CategoryList extends StatelessWidget {
                         locale: Localizations.localeOf(context).languageCode,
                       ) ??
                       t.routingRegionName(store.routingRegion),
-            if (rules > 0) '${t.hybridRouting}: ${t.settingsRulesCount(rules)}',
+            ?hybrid,
           ].join(' • '),
           onTap: () => onOpen(RoutingSettingsPage(store: store)),
         ),
@@ -755,12 +760,16 @@ class _CategoryList extends StatelessWidget {
         // r31 — Android only: the meter (TrafficMeter.kt) has no desktop
         // twin, so the entry is hidden on Windows/Linux (owner: remove
         // traffic analysis from the Windows build completely).
+        // Smart Data Manager (docs/data-manager.md) — the same entry (same
+        // key) now opens the Data Manager; the tunnel dashboard above is one
+        // tap away inside it («Tunnel analytics»).
         if (TrafficClient.instance.supported)
           _ListRow(
             keyId: 'settings-cat-traffic',
             icon: AppAssets.iconGraphUp,
-            title: TrafficStrings.of(context).title,
-            summary: TrafficStrings.of(context).subtitle,
+            title: DmStrings.of(context).g('hubTitle'),
+            summary: DmStrings.of(context).g('hubSubtitle'),
+            // one page for usage AND limits (docs/data-manager.md §14)
             onTap: () => onOpen(TrafficAnalyticsPage(store: store)),
           ),
         // Family Shield (phase 3) — Android only (the VpnService + zeptun
@@ -997,7 +1006,7 @@ class _CoreLogPageState extends State<CoreLogPage> {
   final CoreLogReader _reader = CoreLogReader();
   CoreLogSnapshot _snapshot = const CoreLogSnapshot(text: '', totalBytes: 0);
   bool _loading = true;
-  Timer? _poll;
+  VisiblePeriodic? _poll;
 
   /// r33 — the log FOLLOWS its tail (owner: «تو حالت Tor over WARP لاگ
   /// فقط لاگ WARP رو نشون میده»): the newest lines — tor.exe's `[tor] …`
@@ -1014,12 +1023,13 @@ class _CoreLogPageState extends State<CoreLogPage> {
     super.initState();
     _scroll.addListener(_onScroll);
     _refresh();
-    _poll = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+    // battery: the 2 s timer exists only while the UI is on screen
+    _poll = VisiblePeriodic(const Duration(seconds: 2), () => _refresh());
   }
 
   @override
   void dispose() {
-    _poll?.cancel();
+    _poll?.dispose();
     _scroll.dispose();
     super.dispose();
   }

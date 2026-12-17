@@ -98,7 +98,7 @@ void main() {
       expect(find.text('تست سرعت'), findsOneWidget);
       expect(find.byKey(const ValueKey('speed-info')), findsOneWidget);
       expect(find.byKey(const ValueKey('speed-back')), findsOneWidget);
-      expect(find.text('Zed VPN'), findsOneWidget);
+      expect(find.text('ZED VPN'), findsOneWidget);
 
       // The dial value + unit (the frame's own spellings).
       expect(find.text('0.0'), findsOneWidget);

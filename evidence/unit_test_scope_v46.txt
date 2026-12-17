@@ -1,5 +1,5 @@
 ================================================================================
-Zed VPN v4.6 — UNIT-TEST JOB SCOPE ANALYSIS (cargo-test + go-test)
+AETHONE v4.6 — UNIT-TEST JOB SCOPE ANALYSIS (cargo-test + go-test)
 Generated: 2026-11-02
 Method:    the pinned source trees were materialized LOCALLY at the exact
            frozen pins (blobless clone + checkout + `rev-parse == pin` assert —
@@ -92,7 +92,7 @@ Job: go-test. Commands: go vet <allowlist>; go test -count=1 -timeout 15m <allow
 
 2.1 Basis: the fork's OWN CI (tests.yml @ 2956a96) defines a "detector"
     leg whose package list is mirrored here. Mapping (upstream detector
-    line -> Zed VPN go-test):
+    line -> AETHONE go-test):
 
     RUN, GATED (23 packages):
       ./psiphon/common                      ./psiphon/common/light
@@ -114,7 +114,7 @@ Job: go-test. Commands: go vet <allowlist>; go test -count=1 -timeout 15m <allow
 2.2 Exclusions, each with its reason (machine-verified on the pinned tree):
 
     EXCLUDED — controller_test.config dependency (upstream paves this file
-    from the CONTROLLER_TEST_CONFIG secret; Zed VPN has no such secret, and
+    from the CONTROLLER_TEST_CONFIG secret; AETHONE has no such secret, and
     an empty file makes ReadFile fail -> a GUARANTEED test failure. These
     stay NOT RUN rather than faked):
       ./psiphon                  (controller_test.go:430, tactics_test.go:44,

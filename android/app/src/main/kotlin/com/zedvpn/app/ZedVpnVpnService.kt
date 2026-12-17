@@ -199,6 +199,38 @@ class ZedVpnVpnService : VpnService() {
                 "txBytes" to svc.readCounter(STATS_TX_BYTES),
             )
         }
+
+        /// Smart Data Manager — what the RUNNING tunnel covers: whether its
+        /// per-flow callbacks are on (routed start) and its per-app scope.
+        /// null = no tunnel up (VPN off, proxy mode, starting, stopping).
+        data class TunnelScope(val routed: Boolean, val appMode: String, val apps: Set<String>)
+
+        fun tunnelScope(): TunnelScope? {
+            val svc = instance ?: return null
+            if (!svc.zeptunUp || svc.engine.state() != com.zedvpn.app.analytics.EngineLifecycle.State.RUNNING) return null
+            return svc.liveScope
+        }
+
+        /// Smart Data Manager (phase 2) — the tunnel's total TUN bytes (rx +
+        /// tx) through the counter gate: an in-process read used to skip
+        /// NetworkStats queries while the tunnel is idle. null = no engine /
+        /// unreadable (the caller then never skips).
+        fun tunnelBytes(): Long? {
+            val svc = instance ?: return null
+            if (!svc.zeptunUp) return null
+            val rx = svc.readCounter(STATS_RX_BYTES)
+            val tx = svc.readCounter(STATS_TX_BYTES)
+            return if (rx < 0 || tx < 0) null else rx + tx
+        }
+
+        /// Smart Data Manager — zeptun_revalidate_flows through the counter
+        /// gate: runs only while the engine is OPEN and can never overlap
+        /// nativeStop's destroy (the same door every counter read uses).
+        fun revalidateFlowsGated(): Boolean {
+            val svc = instance ?: return false
+            if (!svc.zeptunUp) return false
+            return svc.counterGate.read { Zeptun.nativeRevalidateFlows().toLong() } == 0L
+        }
     }
 
     @Volatile private var descriptor: ParcelFileDescriptor? = null
@@ -236,6 +268,10 @@ class ZedVpnVpnService : VpnService() {
     /// captured, DNS hijack, routed callbacks). Toggling it restarts the
     /// tunnel like a port change; rule edits alone never do.
     @Volatile private var liveShield: Boolean = false
+
+    /// Smart Data Manager — the running tunnel's flow-callback / app scope
+    /// (see [tunnelScope]); null while no engine is published.
+    @Volatile private var liveScope: TunnelScope? = null
 
     /// Family Shield 2.1 — the loopback-gate session zeptun authenticates
     /// with (secret prefix; a new session restarts zeptun).
@@ -739,12 +775,15 @@ class ZedVpnVpnService : VpnService() {
             return abort("stopped-during-start")
         }
         onNativeCall()
+        val quotaRouted = com.zedvpn.app.datamanager.QuotaGuard.wantsRoutedStart(this)
         val rc = if (routing != null) {
             Zeptun.nativeStartRouted(this, fd.fd, toml, routing.routeServers)
-        } else if (metered || shieldPlan.active) {
+        } else if (metered || shieldPlan.active || quotaRouted) {
             // Family Shield is a trigger for the routed start too: the flow
             // callback carries the shield verdict and app restrictions even
             // on a single-tunnel protocol (no route servers, no policy).
+            // Smart Data Manager: so is a Block quota rule (the callback is
+            // the only place ZedVpn can refuse an app's flow).
             Zeptun.nativeStartRouted(this, fd.fd, toml, "")
         } else {
             Zeptun.nativeStart(this, fd.fd, toml)
@@ -776,6 +815,11 @@ class ZedVpnVpnService : VpnService() {
         liveRoutingKey = routingKey
         liveShield = shieldPlan.active
         liveGateKey = gateKey
+        liveScope = TunnelScope(
+            routed = routing != null || metered || shieldPlan.active || quotaRouted,
+            appMode = if (appMode == "allow" && !allowApplied) "all" else appMode,
+            apps = apps.toSet(),
+        )
         com.zedvpn.app.shield.FamilyShield.anyTunnelUp = true
         // Family Shield phase 2: the list updater fetches through this
         // tunnel's SOCKS listener (the app's own uid is outside the VPN).
@@ -818,6 +862,9 @@ class ZedVpnVpnService : VpnService() {
                 "(protect callback installed)",
         )
         EngineBridge.emit(upEvent(port))
+        // Smart Data Manager: start the quota loop for this tunnel (never
+        // fatal to the tunnel).
+        runCatching { com.zedvpn.app.datamanager.QuotaGuard.onTunnelUp(this) }
         // v1.0.1 — the home widget + the QS tile flip with the real thing:
         // zeptun is serving the TUN now, so the surfaces say CONNECTED.
         ZedVpnHomeWidget.pushNamed(this, ZedVpnHomeWidget.STATE_CONNECTED)
@@ -907,6 +954,8 @@ class ZedVpnVpnService : VpnService() {
         if (meteredLive) com.zedvpn.app.analytics.TrafficMeter.end()
         meteredLive = false
         liveRoutingKey = ""
+        liveScope = null
+        runCatching { com.zedvpn.app.datamanager.QuotaGuard.onTunnelDown() }
         com.zedvpn.app.shield.FamilyShield.anyTunnelUp = false
         com.zedvpn.app.shield.ShieldLists.onTunnelDown()
         if (liveShield) com.zedvpn.app.shield.FamilyShield.onTunnelDown(reason)

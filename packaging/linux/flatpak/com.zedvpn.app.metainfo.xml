@@ -15,8 +15,8 @@
     the tunnel too; the state is restored on disconnect.</p>
   </description>
   <launchable type="desktop-id">com.zedvpn.app.desktop</launchable>
-  <url type="homepage">https://github.com/Z5GIT/zvpn</url>
-  <url type="bugtracker">https://github.com/Z5GIT/zvpn/issues</url>
+  <url type="homepage">https://github.com/Z5GIT/zedvpn</url>
+  <url type="bugtracker">https://github.com/Z5GIT/zedvpn/issues</url>
   <developer_name>Z5GIT</developer_name>
   <content_rating type="oars-1.1"/>
   <releases>

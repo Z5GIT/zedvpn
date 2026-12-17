@@ -1,4 +1,4 @@
-=== Zed VPN v4.2 evidence — workflow at its REAL PATH inside the ZIP (employer review of v4.1, item 1) ===
+=== AETHONE v4.2 evidence — workflow at its REAL PATH inside the ZIP (employer review of v4.1, item 1) ===
 date: 2026-11-01T11:31:15Z
 
 path   : .github/workflows/native-ci.yml
@@ -35,5 +35,5 @@ extracted from the delivered ZIP has the same sha256 and passes actionlint
 transcript and the sealed-hash values of this file and the manifest are
 published in the delivery-side verification file shipped next to the ZIP
 (outside the package, to avoid self-reference):
-  ZEDVPN_Phase2_CI_Artifacts_v4_2_zip_verification.txt
+  AETHONE_Phase2_CI_Artifacts_v4_2_zip_verification.txt
 === end of evidence ===

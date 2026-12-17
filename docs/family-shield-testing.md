@@ -39,7 +39,7 @@ feature set): 108 passed, 1 skipped (TUN inside a namespace, not permitted in th
 this includes the existing `tcp_sim` scenarios and the rest of the library's unit tests. The full
 upstream gate (Debug, ReleaseSafe, mobile preset, C-ABI smoke, netns, TUN integration) runs in CI.
 
-## 2. Kotlin JVM unit tests — `android/app/src/test/kotlin/com/chakcaad/zedvpn/shield/`
+## 2. Kotlin JVM unit tests — `android/app/src/test/kotlin/com/zedvpn/app/shield/`
 
 Run by CI step "Hybrid routing + Family Shield — Kotlin unit tests" (fail-closed: ≥ 4 suites / 30 tests).
 
@@ -84,7 +84,7 @@ real device**.
 ## 5. Phase 2 — emulator end-to-end (CI job `shield-e2e`) — passing evidence only
 
 Source: native-ci run **46006344077** on `feature/family-shield-phase2` @ `6eaddf5`
-(https://github.com/Z5GIT/zvpn/actions/runs/46006344077), job
+(https://github.com/Z5GIT/zedvpn/actions/runs/46006344077), job
 "Family Shield e2e (emulator: DNS, uid, loopback guard, IPv6, revalidation)" = **success**, artifact
 `shield-e2e-evidence` (`results.txt`: **35 PASS, 0 FAIL**, no NOTE lines; no tombstone, no
 `SIGSYS`/`seccomp` line in any captured logcat; the app pid stayed 3711 from tunnel start to the end).
@@ -155,7 +155,7 @@ Branch `feature/family-shield-phase2.1-socks`. Everything below is **emulator** 
 
 * Run **46018931795** @ `643d2d0`: Kotlin unit tests did not compile (`val P = LoopbackSession.Probe`);
   e2e skipped. Fixed in `3758874`.
-* Run **46184976781** @ `015123c` (https://github.com/Z5GIT/zvpn/actions/runs/46184976781):
+* Run **46184976781** @ `015123c` (https://github.com/Z5GIT/zedvpn/actions/runs/46184976781):
   every job green except **Family Shield e2e** (job 141108001962), step "real-core loopback gates":
   stub-listener e2e 35/35 PASS; real cores **23 PASS / 4 UNPROVEN / 4 FAIL**.
 
@@ -251,7 +251,7 @@ compiled locally (BoringSSL/quiche) — CI cargo-test. `shellcheck -S warning` c
 
 ### 6.5 Run 46261375678 @ `497ad43` — emulator results (fix loop 3)
 
-https://github.com/Z5GIT/zvpn/actions/runs/46261375678 — every job green except **Family Shield
+https://github.com/Z5GIT/zedvpn/actions/runs/46261375678 — every job green except **Family Shield
 e2e** (job 141347396591), step "Family Shield real-core loopback gates". **Emulator** (Android 16,
 sdk 36, x86_64, 16 KB pages, CI; universal release APK r146). Stub-listener e2e 35/35 PASS; real
 cores **59 PASS / 4 FAIL / 3 UNPROVEN** (`shield-e2e-evidence/cores/results.txt`). All four FAILs are

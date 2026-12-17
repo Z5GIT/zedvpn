@@ -92,15 +92,15 @@ void main() {
       await tester.pumpWidget(_booth(GeneralSettingsPage(store: store)));
       await tester.pumpAndSettle();
 
-      // v1.0.0 (round 18): the version row shows the REAL number
-      // («در قسمت تنظیمات عمومی نسخه برنامه رو بنویس طبیعتا نسخه 1.0.0
-      // باید باشه»); the repo / Telegram / Instagram link rows are back
-      // from the beta-window drop (this round's decree).
+      // Zed branding: the real version, Z5GIT repository and Telegram
+      // support row are visible; website / Instagram rows are not shipped.
       expect(find.byKey(const ValueKey('nav-app-version')), findsOneWidget);
       expect(find.text(appVersion), findsOneWidget); // == '1.0.1' (fa)
       expect(find.byKey(const ValueKey('nav-repository')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-telegram')), findsOneWidget);
-      expect(find.byKey(const ValueKey('nav-instagram')), findsOneWidget);
+      expect(find.text('Z5GIT/zedvpn'), findsOneWidget);
+      expect(find.text('@zedvpn_ir'), findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-instagram')), findsNothing);
     });
   });
 

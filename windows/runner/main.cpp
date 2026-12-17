@@ -106,7 +106,7 @@ LONG WINAPI CrashLogFilter(EXCEPTION_POINTERS* ep) {
 }
 // r31 — the process-wide single-instance mutex (also named in the
 // installer's AppMutex, so setup/uninstall ask to close a running app).
-constexpr wchar_t kInstanceMutex[] = L"ZEDVPN_SingleInstance_Mutex";
+constexpr wchar_t kInstanceMutex[] = L"Zed VPN_SingleInstance_Mutex";
 
 bool HasFlag(const wchar_t* flag) {
   int argc = 0;
@@ -122,7 +122,7 @@ bool HasFlag(const wchar_t* flag) {
 
 // Surfaces the already-running instance (it may be hidden in the tray).
 void SurfaceRunningInstance() {
-  HWND other = ::FindWindowW(L"ZEDVPN_MAIN_WINDOW", nullptr);
+  HWND other = ::FindWindowW(L"Zed VPN_MAIN_WINDOW", nullptr);
   if (other == nullptr) return;
   DWORD pid = 0;
   ::GetWindowThreadProcessId(other, &pid);

@@ -1,4 +1,4 @@
-Zed VPN — DOCX/PDF TOC + page verification (employer fix #5)
+AETHONE — DOCX/PDF TOC + page verification (employer fix #5)
 Date: 2026-10-31T15:30:14Z
 
 Method (ONE render method for every side of the comparison):
@@ -13,8 +13,8 @@ paragraphs carrying the real page numbers measured in the probe render;
 the 'Update Field' note paragraph of v3 is REMOVED.
 
 raw DOCX      : report_v4_raw.docx
-patched DOCX  : ZEDVPN_گزارش_تفاوت_باندل_CI_نسخه۴.docx
-final PDF     : ./ZEDVPN_گزارش_تفاوت_باندل_CI_نسخه۴.pdf
+patched DOCX  : AETHONE_گزارش_تفاوت_باندل_CI_نسخه۴.docx
+final PDF     : ./AETHONE_گزارش_تفاوت_باندل_CI_نسخه۴.pdf
 
 TOC note paragraph (v3 leftover, 'Update Field') removed: YES
 TOC page in render: 2   probe pages: 10   final pages: 10   equal: True

@@ -14,7 +14,7 @@ constexpr int kMenuQuitId = 101;
 constexpr int kMenuToggleId = 102;
 constexpr int kMenuSep1Id = 110;
 constexpr int kMenuSep2Id = 111;
-constexpr wchar_t kSinkClass[] = L"ZEDVPN_TRAY_SINK";
+constexpr wchar_t kSinkClass[] = L"Zed VPN_TRAY_SINK";
 
 // Persian menu labels as explicit UTF-16 code units — the runner compiles
 // without /utf-8 (windows/CMakeLists.txt applies /W4 /WX but no source

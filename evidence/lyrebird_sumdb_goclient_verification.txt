@@ -1,4 +1,4 @@
-=== Zed VPN v4.2 evidence — official Go-client SumDB verification (employer review of v4.1, item 2) ===
+=== AETHONE v4.2 evidence — official Go-client SumDB verification (employer review of v4.1, item 2) ===
 date: 2026-11-01T11:18:03Z   environment: analysis sandbox (NOT CI, NOT a real build)
 
 purpose: the v4.1 proxy-path proof (curl lookup + h1 grep) did NOT validate the
@@ -13,7 +13,7 @@ GOSUMDB:   sum.golang.org   GOPROXY: https://proxy.golang.org,direct
 bypass env cleared: GOFLAGS GONOPROXY GONOSUMDB GOPRIVATE (all empty)
 
 --- step 1: scratch module requiring EXACTLY the pinned pseudo-version ---
-module zedvpn-sumdb-verify
+module aethone-sumdb-verify
 
 go 1.26.3
 
@@ -91,7 +91,7 @@ control A exit: 0 — built-in key used (special-cased name), verification PASSE
   here for reproducibility; the CI patch therefore always verifies in a
   fresh temp module so the signed record is genuinely checked).
 exit code: 1 (expected: non-zero — fail-closed on untrusted sumdb config)
-go: creating new go.mod: module zedvpn-sumdb-verify-ctrl
+go: creating new go.mod: module aethone-sumdb-verify-ctrl
 go: gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@v0.0.0-20260312101154-fc105a03c0e0: verifying go.mod: invalid GOSUMDB: invalid verifier hash
 => CONTROL B OK: the official client refuses an untrusted/invalid sumdb configuration and never proceeds without verified signed records.
 

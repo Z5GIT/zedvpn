@@ -11,10 +11,7 @@ pluginManagement {
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
-        // Google's official Maven Central mirror first: repo.maven.apache.org
-        // rate-limits shared GitHub runner IPs with HTTP 429 (observed
-        // 2026-12-14 on kotlin-gradle-plugins-bom:2.2.20). Originals remain
-        // as fallbacks; Android artifacts still come from google().
+        // Google's official Maven Central mirror first (HTTP 429 resilience).
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         google()
         mavenCentral()

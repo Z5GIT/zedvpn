@@ -307,7 +307,7 @@ jobs:
         run: |
           set -euo pipefail
           cd android
-          ./gradlew --no-daemon :app:testDebugUnitTest --tests 'com.zedvpn.app.analytics.*'
+          ./gradlew --no-daemon :app:testDebugUnitTest --tests 'com.zedvpn.app.analytics.*' --tests 'com.zedvpn.app.datamanager.*' --tests 'com.zedvpn.app.routing.*'
           # per-suite evidence (Flutter relocates the gradle build dir)
           for x in ../build/app/test-results/testDebugUnitTest/TEST-com.zedvpn.app.analytics.*.xml app/build/test-results/testDebugUnitTest/TEST-com.zedvpn.app.analytics.*.xml; do [ -f "$x" ] && grep -o '<testsuite [^>]*>' "$x" || true; done
           # Battery 2.4: per-test evidence (name + time; a failure prints its <failure>)

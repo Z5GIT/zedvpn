@@ -394,7 +394,7 @@ env:
   # same pin the in-app updater enforces (lib/updater/signing_pin.dart,
   # UpdateChannel.kt). Independently extracted from the real 1.0.4 / 1.0.5
   # APKs (docs/updater.md «Signing pin»).
-  RELEASE_CERT_SHA256: "2e69dc89a53593f5f483b87579a6172d56340dfb18d476e689a5348ac0ada707"
+  RELEASE_CERT_SHA256: "635b718033384b72285a86828bb30f3fc07cce446ceddab54e4ac7ad2e6278f1"
   NDK_EVAL_CANDIDATE: "28.2.13676358"  # r28c — evaluation candidate per N4 (NOT approved for use)
   NDK_LTS_CURRENT:    "30.0.16248370"  # r30 — current LTS, recorded only; upgrades go through the N8 gate
 
@@ -1097,6 +1097,12 @@ jobs:
           rm -f "$src/aether/src/loopback_gate.rs"
           git -C "$src" apply --whitespace=nowarn "$GITHUB_WORKSPACE/scripts/aether-loopback-gate.patch"
           echo "aether loopback-gate patch applied: $(sha256sum "$GITHUB_WORKSPACE/scripts/aether-loopback-gate.patch" | cut -c1-16)"
+          # Round 33 — the indexed rule set (routing.rs), so cargo test covers it.
+          git -C "$src" apply --whitespace=nowarn "$GITHUB_WORKSPACE/scripts/aether-routing-index.patch"
+          echo "aether routing-index patch applied: $(sha256sum "$GITHUB_WORKSPACE/scripts/aether-routing-index.patch" | cut -c1-16)"
+          # Round 34 — battery (psiphon.rs, wireguard.rs, tor.rs), so cargo test covers it.
+          git -C "$src" apply --whitespace=nowarn "$GITHUB_WORKSPACE/scripts/aether-battery.patch"
+          echo "aether battery patch applied: $(sha256sum "$GITHUB_WORKSPACE/scripts/aether-battery.patch" | cut -c1-16)"
 
       - name: Fetch locked sources and apply the boring-sys 5.3.0 patch (byte-identical to build_native.sh)
         run: |
@@ -1896,7 +1902,7 @@ jobs:
           # lists, mandatory priority, uid match, invalid uid, unknown-domain
           # policy, conflicts, snapshot generation + golden, PIN verify /
           # backoff / recovery, profile switching, content sources, events.
-          ./gradlew --no-daemon :app:testDebugUnitTest --tests 'com.zedvpn.app.routing.*' --tests 'com.zedvpn.app.shield.*' --tests 'com.zedvpn.app.analytics.*'
+          ./gradlew --no-daemon :app:testDebugUnitTest --tests 'com.zedvpn.app.routing.*' --tests 'com.zedvpn.app.shield.*' --tests 'com.zedvpn.app.analytics.*' --tests 'com.zedvpn.app.datamanager.*'
           mkdir -p "$GITHUB_WORKSPACE/test-evidence"
           # Flutter relocates the gradle build dir to <repo>/build/app
           for d in app/build/test-results ../build/app/test-results; do [ -d "$d" ] && cp -r "$d" "$GITHUB_WORKSPACE/test-evidence/hybrid-routing-junit" || true; done
@@ -1917,6 +1923,33 @@ jobs:
               print("::error::ShieldPhase2Test (phase-2 admin/status/backup/guard suite) missing"); sys.exit(1)
           if bad:
               print(f"::error::Family Shield unit tests: {bad} failures/errors"); sys.exit(1)
+          PY
+
+      # SDM phase 2 — the Smart Data Manager JVM + Robolectric suites ran in
+      # the gradle call above; fail closed if they did not, and print each
+      # suite's counts as evidence.
+      - name: Smart Data Manager — Kotlin unit test evidence
+        run: |
+          set -euo pipefail
+          cd android
+          python3 - <<'PY'
+          import glob, re, sys
+          pat = 'test-results/testDebugUnitTest/TEST-com.zedvpn.app.datamanager.*.xml'
+          files = glob.glob('app/build/' + pat) + glob.glob('../build/app/' + pat)
+          total = bad = 0
+          for f in sorted(files):
+              head = open(f).read().split('<testcase', 1)[0]
+              n = int(re.search(r'tests="(\d+)"', head).group(1))
+              e = sum(int(x) for x in re.findall(r'(?:failures|errors)="(\d+)"', head))
+              total += n; bad += e
+              print(f"{f.rsplit('/',1)[-1]}: tests={n} failures+errors={e}")
+          print(f"Smart Data Manager suites: {len(files)} files, {total} tests")
+          need = ['QuotaGuardPhase2Test', 'QuotaGuardLifecycleTest', 'GuardCoreTest', 'ConfigStoreTest', 'QuotaEvaluatorTest']
+          missing = [n for n in need if not any(n in f for f in files)]
+          if missing:
+              print(f"::error::Smart Data Manager suites missing: {missing}"); sys.exit(1)
+          if bad:
+              print(f"::error::Smart Data Manager unit tests: {bad} failures/errors"); sys.exit(1)
           PY
 
       # v4.35 (owner round 11, the beta-release decree: «نسخه های مختلف cpu

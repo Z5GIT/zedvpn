@@ -16,7 +16,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../core/app_assets.dart';
 import '../../core/app_theme.dart';
 import '../../core/design_tokens.dart';
-import '../../core/glass_mode.dart';
 import '../../core/motion.dart';
 import '../home/widgets/hero_logo.dart' show ScanRings;
 import '../home/widgets/location_header.dart' show LocationHeader;
@@ -324,9 +323,7 @@ class _AethSwitchState extends State<AethSwitch> {
             widthFactor: 1,
             child: Opacity(
               opacity: enabled ? 1 : 0.45,
-              child: ZedGlassSurface(
-                radius: AethSwitch.height / 2,
-                child: AnimatedContainer(
+              child: AnimatedContainer(
                 key: const ValueKey('aeth-switch-track'),
                 duration: duration,
                 curve: curve,
@@ -415,7 +412,6 @@ class _AethSwitchState extends State<AethSwitch> {
                       ),
                     ),
                   ],
-                ),
                 ),
               ),
             ),
@@ -651,9 +647,7 @@ class SettingSegmented<T> extends StatelessWidget {
     final h = height ?? 42 * s;
     return Directionality(
       textDirection: appContentDirection(context),
-      child: ZedGlassSurface(
-        radius: trackRadius ?? 14 * s,
-        child: Container(
+      child: Container(
         height: h,
         padding: inset ?? EdgeInsets.all(3 * s),
         decoration: BoxDecoration(
@@ -752,7 +746,6 @@ class SettingSegmented<T> extends StatelessWidget {
               ],
             );
           },
-        ),
         ),
       ),
     );
@@ -1625,7 +1618,7 @@ class SettingActionButton extends StatelessWidget {
                     width: 20 * s,
                     height: 20 * s,
                     child: ScanRings(
-                      color: AethColors.textPrimary,
+                      color: AethColors.onAccent,
                       size: 20 * s,
                     ),
                   ),
@@ -1640,7 +1633,7 @@ class SettingActionButton extends StatelessWidget {
                           fontFamily: 'IRANYekanX',
                           fontWeight: FontWeight.w600,
                           fontSize: 12 * s,
-                          color: AethColors.textPrimary,
+                          color: AethColors.onAccent,
                         ),
                       ),
                     ),
@@ -1654,7 +1647,7 @@ class SettingActionButton extends StatelessWidget {
                   fontFamily: 'IRANYekanX',
                   fontWeight: FontWeight.w700,
                   fontSize: 13 * s,
-                  color: AethColors.textPrimary,
+                  color: AethColors.onAccent,
                 ),
               ),
       ),

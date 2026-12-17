@@ -1,4 +1,4 @@
-Zed VPN repository transfer manifest — branch ci-bootstrap/v4.4
+AETHONE repository transfer manifest — branch ci-bootstrap/v4.4
 generated: 2026-11-01
 lists every tracked file EXCEPT this manifest itself (no self-hash;
 the manifest's own final SHA256 is published in the external verification

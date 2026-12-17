@@ -1,4 +1,4 @@
-=== Zed VPN v4.4 — focused validation of the corrective round ===
+=== AETHONE v4.4 — focused validation of the corrective round ===
 
 scripts/build_native.sh unchanged vs delivered v4.3: True  (d7d9a7325d26b3c8…)
 scripts/inspect_elf.sh unchanged vs delivered v4.3: True  (392ca7a37ac33729…)

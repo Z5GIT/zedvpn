@@ -27,12 +27,14 @@ import '../../core/app_assets.dart';
 import '../../core/app_theme.dart';
 import '../../core/brand_svg.dart';
 import '../../core/design_tokens.dart';
+import '../../core/zed_glass_surface.dart';
 import '../../core/motion.dart';
+import '../../core/app_meta.dart';
 import '../shared/theme_toggle_tile.dart';
 
 /// The Telegram channel — the info tile's destination on every page.
 Future<void> openTelegramChannel() async {
-  final uri = Uri.parse('https://t.me/z_index_net');
+  final uri = Uri.parse(telegramChannelUrl);
   // External browser/app — never an in-app webview (same as home).
   await launchUrl(uri, mode: LaunchMode.externalApplication);
 }
@@ -211,14 +213,22 @@ class _SubPageTopBar extends StatelessWidget {
     // the START edge pointing outward (fa: right ›, LTR: left ‹), the
     // theme tile at the END edge.
     final rtl = appContentDirection(context) == TextDirection.rtl;
-    final theme = ThemeToggleTile(
-      store: store,
-      size: tile,
-      iconSize: AethGeometry.topTileIcon * s,
-      tileKey: const ValueKey('subpage-info'),
+    final glassEnabled = store.surfaceTheme == SurfaceTheme.glass;
+    final theme = ZedGlassSurface(
+      enabled: glassEnabled,
+      refraction: store.glassRefraction,
+      animate: store.glassAnimationsEnabled && store.animationsEnabled,
+      radius: AethGeometry.topTileRadius * s,
+      child: ThemeToggleTile(
+        store: store,
+        size: tile,
+        iconSize: AethGeometry.topTileIcon * s,
+        tileKey: const ValueKey('subpage-info'),
+      ),
     );
     final back = _TopTile(
       key: const ValueKey('subpage-back'),
+      store: store,
       asset: rtl ? AppAssets.iconRight2 : AppAssets.iconLeft2,
       size: tile,
       iconSize: AethGeometry.topTileIcon * s,
@@ -264,6 +274,7 @@ class _SubPageTopBar extends StatelessWidget {
 class _TopTile extends StatelessWidget {
   const _TopTile({
     super.key,
+    required this.store,
     required this.asset,
     required this.size,
     required this.iconSize,
@@ -271,6 +282,7 @@ class _TopTile extends StatelessWidget {
     this.onTap,
   });
 
+  final ConnectionStore store;
   final String asset;
   final double size;
   final double iconSize;
@@ -286,22 +298,36 @@ class _TopTile extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: AethColors.topTile,
-            borderRadius: BorderRadius.circular(AethGeometry.topTileRadius * s),
-            // Owner: the round top buttons carry NO shadow, light or night.
-          ),
-          child: Center(
-            child: SvgPicture.asset(
-              asset,
-              width: iconSize,
-              height: iconSize,
-              colorFilter: ColorFilter.mode(
-                AethColors.textPrimary,
-                BlendMode.srcIn,
+        child: ZedGlassSurface(
+          enabled: store.surfaceTheme == SurfaceTheme.glass,
+          refraction: store.glassRefraction,
+          animate: store.glassAnimationsEnabled && store.animationsEnabled,
+          radius: AethGeometry.topTileRadius * s,
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: store.surfaceTheme == SurfaceTheme.glass
+                  ? Colors.transparent
+                  : AethColors.topTile,
+              borderRadius: BorderRadius.circular(AethGeometry.topTileRadius * s),
+              border: store.surfaceTheme == SurfaceTheme.glass
+                  ? Border.all(
+                      color: AethColors.hairline.withValues(alpha: 0.35),
+                      width: 0.8,
+                    )
+                  : null,
+              // Owner: the round top buttons carry NO shadow, light or night.
+            ),
+            child: Center(
+              child: SvgPicture.asset(
+                asset,
+                width: iconSize,
+                height: iconSize,
+                colorFilter: ColorFilter.mode(
+                  AethColors.textPrimary,
+                  BlendMode.srcIn,
+                ),
               ),
             ),
           ),

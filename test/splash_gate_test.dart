@@ -89,7 +89,7 @@ void main() {
     final live = tester.widget<SplashScene>(find.byType(SplashScene));
     expect(live.field, 1);
     expect(live.wordmark, 1);
-    expect(find.text('Zed VPN'), findsOneWidget);
+    expect(find.text('ZED VPN'), findsOneWidget);
     expect(tester.getCenter(tile), const Offset(201, 437));
 
     // The beat runs out and the overlay unmounts, never to return.

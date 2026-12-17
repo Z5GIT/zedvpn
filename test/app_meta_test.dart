@@ -89,6 +89,12 @@ void main() {
       s.langSystem;
       s.langDesc;
       s.secHomeLook;
+      s.secSurfaceTheme;
+      s.surfaceThemeClassic;
+      s.surfaceThemeGlass;
+      s.glassRefraction;
+      s.glassAnimations;
+      s.glassAnimationsDesc;
       s.lookOne;
       s.lookTwo;
       s.secMotion;

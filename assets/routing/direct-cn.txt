@@ -1,4 +1,4 @@
-# Zed VPN country routing profile — China (cn)
+# AETHONE country routing profile — China (cn)
 # v4.41 (round 17): the selected routing area's own traffic goes DIRECT
 # (bypasses the tunnel); everything else tunnels. Consumed by the aether
 # core through AETHER_ROUTES_FILE ([block]/[direct] sections; bare

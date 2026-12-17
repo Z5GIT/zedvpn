@@ -117,6 +117,15 @@ packages:
     description: flutter
     source: sdk
     version: "0.0.0"
+  glisse_flutter:
+    dependency: "direct main"
+    description:
+      path: "."
+      ref: eeb4a5c35b886802cfedbe4b55f5c279468bad7c
+      resolved-ref: eeb4a5c35b886802cfedbe4b55f5c279468bad7c
+      url: "https://github.com/devilAPI/glisse-flutter.git"
+    source: git
+    version: "0.6.0"
   html:
     dependency: transitive
     description:

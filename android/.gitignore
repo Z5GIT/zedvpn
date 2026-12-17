@@ -1,4 +1,4 @@
-# AETHONE deviation from the Flutter template (v4.9): the Gradle wrapper
+# Zed VPN deviation from the Flutter template (v4.9): the Gradle wrapper
 # (jar + gradlew scripts) IS committed so any clone builds reproducibly
 # with the pinned 9.8.2 distribution — no template/network re-generation
 # step can drift. Version is pinned in gradle/wrapper/gradle-wrapper.properties.

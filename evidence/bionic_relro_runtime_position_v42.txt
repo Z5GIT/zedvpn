@@ -1,4 +1,4 @@
-=== Zed VPN v4.2 evidence — corrected Bionic multi-PT_GNU_RELRO position (employer review of v4.1, item 3) ===
+=== AETHONE v4.2 evidence — corrected Bionic multi-PT_GNU_RELRO position (employer review of v4.1, item 3) ===
 date: 2026-11-01 (UTC)   scope: documentation-position correction; zero code/flag/pin changes
 baseline evidence: evidence/bionic_relro_16kb_evidence.txt (v4.1, sha256-verified AOSP fetches)
 

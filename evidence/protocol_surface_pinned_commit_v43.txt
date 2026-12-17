@@ -1,7 +1,7 @@
-=== Zed VPN v4.3 evidence — MASTER surface of the PINNED Aether commit ===
+=== AETHONE v4.3 evidence — MASTER surface of the PINNED Aether commit ===
 date: 2026-11-01T13:24:19Z
 pinned commit (frozen): d58f9d568083129ce2c767c85054021eb3ee6a38  (Aether 2.4.0, subject: 'Fix the 2.4.0 release notes to cover everything since 2.3.0')
-local checkout: work_zedvpn/phase2_evidence/src/aether  (git rev-parse HEAD == pin, proven 2026-10-31)
+local checkout: work_aethone/phase2_evidence/src/aether  (git rev-parse HEAD == pin, proven 2026-10-31)
 method: byte-identity of the six key files vs live raw.githubusercontent.com at the pin;
         every line number below read DIRECTLY from the local pinned files (no arithmetic).
 

@@ -1,4 +1,4 @@
-zip: /home/z/my-project/work_zedvpn/v41_evidence/lyrebird_proxy.zip
+zip: /home/z/my-project/work_aethone/v41_evidence/lyrebird_proxy.zip
 files hashed: 67
 computed module h1:  h1:uzPZpf45zlpdB/Gyk8P+QGjsuEeReitMpsaPiBmHncM=
 sum.golang.org h1:   h1:uzPZpf45zlpdB/Gyk8P+QGjsuEeReitMpsaPiBmHncM=

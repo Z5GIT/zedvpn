@@ -1705,7 +1705,7 @@ bool ElevateAtStartup(int* exit_code) {
   // The loop guard doubles as the user's escape hatch: the elevated side
   // sets it (so the root instance never re-prompts), and anyone can plant
   // it to force the unprivileged mode on purpose.
-  if (getenv("ZEDVPN_ELEVATION_ATTEMPT") != nullptr) return false;
+  if (getenv("Zed VPN_ELEVATION_ATTEMPT") != nullptr) return false;
   // Headless / CI launches (the desktop-smoke Xvfb boot) must never sit on
   // a polkit prompt: only ask when a real session marked the environment.
   // CI=true covers every hosted-runner environment explicitly — the smoke
@@ -1742,7 +1742,7 @@ bool ElevateAtStartup(int* exit_code) {
       pass.push_back(std::string(name) + "=" + value);
     }
   }
-  pass.push_back("ZEDVPN_ELEVATION_ATTEMPT=1");
+  pass.push_back("Zed VPN_ELEVATION_ATTEMPT=1");
 
   const std::string self = ExePath();
   if (self.empty() || access(self.c_str(), X_OK) != 0) return false;

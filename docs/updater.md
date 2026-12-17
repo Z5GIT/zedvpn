@@ -6,7 +6,7 @@ Settings › **Updates / به‌روزرسانی** (category list + settings sea
 
 | Step | How |
 |---|---|
-| Check | `GET https://api.github.com/repos/Z5GIT/zvpn/releases/latest` (stable only). `If-None-Match` with the cached ETag (a repeat check is a free `304`). Concurrent checks share ONE request (single flight). Manual button on the page — never throttled. |
+| Check | `GET https://api.github.com/repos/Z5GIT/zedvpn/releases/latest` (stable only). `If-None-Match` with the cached ETag (a repeat check is a free `304`). Concurrent checks share ONE request (single flight). Manual button on the page — never throttled. |
 | Start-up prompt | Toggle (default **on**), Android only, ~6 s after launch, **once per app run** (rebuilds, locale changes and resumes never re-trigger it), **≤ 1 successful automatic check per 24 h**, failure backoff (below). Dialog only when an update exists («Later» / «View»). No background service, no WorkManager, no alarms, no automatic APK download. |
 | Compare | See «Version policy». |
 | Pick APK | `Build.SUPPORTED_ABIS` order → `zedvpn-<version>-<abi>.apk`; fallback `zedvpn-<version>-universal.apk` when published. |
@@ -51,11 +51,11 @@ checking · up to date (or «no stable release published» on a 404) · update a
 - Precedence follows SemVer 2.0: **build metadata (`+N`) is ignored**. An equal versionName is never offered, whatever the build number (`v1.0.5+7` over an installed 1.0.5 = «up to date»), so the displayed version always changes on an update.
 - The installed build number is derived from the real versionCode (`--split-per-abi`: versionCode = 1000 × abi + build; armeabi-v7a 1, arm64-v8a 2, x86_64 4 — v1.0.5 ships 1006 / 2006 / 4006).
 - After download the APK's `versionName` must equal the release version and its versionCode must exceed the installed one (Dart and native).
-- The release workflow refuses ambiguous versions: pubspec must be `X.Y.Z+N` (1 ≤ N ≤ 999), and a versionName that already has a published release (incl. `+…` / `-…` variants) is refused — **bump X.Y.Z for every release**. This branch is `1.0.5+7` (versionCode 2007 on arm64): installable over 1.0.5 for testing, but it can never be published as-is.
+- The release workflow refuses ambiguous versions: pubspec must be `X.Y.Z+N` (1 ≤ N ≤ 999), and a versionName that already has a published release (incl. `+…` / `-…` variants) is refused — **bump X.Y.Z for every release**. 1.0.6 ships as `1.0.6+8` (versionCode 1008 / 2008 / 4008) — the first published release that contains this updater; the next release must be `1.0.7+9` or later (or any higher X.Y.Z with a higher build number).
 
 ## Signing pin
 
-`2E:69:DC:89:A5:35:93:F5:F4:83:B8:75:79:A6:17:2D:56:34:0D:FB:18:D4:76:E6:89:A5:34:8A:C0:AD:A7:07`
+`63:5B:71:80:33:38:4B:72:28:5A:86:82:8B:B3:0F:3F:C0:7C:CE:44:6C:ED:DA:B5:4E:4A:C7:AD:2E:62:78:F1`
 
 - A deliberate code constant in `lib/updater/signing_pin.dart` and `UpdateChannel.kt`; `test/updater_phase2_test.dart` asserts both copies are the same digest (the doc-match test in `test/updater_test.dart` stays, but docs are not the proof). CI gates (`RELEASE_CERT_SHA256` in `native-ci.yml` and `android-release-arm64.yml`) require every release-signed APK to carry exactly one signer equal to it.
 - Independent evidence (2026-12-13, own APK Signing Block parser + JDK `keytool -printcert -jarfile` / `jarsigner -verify`): v1.0.5 and v1.0.4 (all three ABIs) carry v1/v2/v3 signatures from ONE certificate `2E69…A707` (`O=Z5GIT, CN=Zed VPN Release`), no v3 rotation lineage. v1.0.3 (`Zed VPN-arm64-v8a.apk`) carries a v2 signature from the OLD key `EBF39C82…1C79` — the compromised key CI blocks.

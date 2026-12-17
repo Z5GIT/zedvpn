@@ -76,7 +76,7 @@ class DurablePrefsStore extends SharedPreferencesStorePlatform {
     if (kIsWeb || !Platform.isWindows) return;
     final store = DurablePrefsStore(
       // The plugin's own resolver: %APPDATA%\<CompanyName>\<ProductName>
-      // from the exe's version resource (Z5GIT\zedvpn).
+      // from the exe's version resource (com.z5git\zedvpn).
       directory: () => PathProviderWindows().getApplicationSupportPath(),
     );
     SharedPreferencesStorePlatform.instance = store;
