@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:glisse_flutter/glisse_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:zedvpn/core/app_theme.dart';
@@ -100,6 +101,8 @@ void main() {
       ),
     );
     await tester.pump(const Duration(milliseconds: 80));
+    expect(find.byType(GlassBackdrop), findsOneWidget);
+    expect(find.byType(Glass), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

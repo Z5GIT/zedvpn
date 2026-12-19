@@ -11,8 +11,8 @@ Glass settings are UI-only and persisted under `zedvpn.settings.*` keys:
 - Refraction: integer percentage from 0 to 100.
 - Glass motion: on/off. The app-wide disable-animations setting and platform reduced-motion preference take precedence.
 
-Glisse is pinned to commit `eeb4a5c35b886802cfedbe4b55f5c279468bad7c` (0.6.0). The shader is preloaded with `GlassShaders.precache()` before the first Flutter frame. Child surfaces that sit on glass are transparent so they do not paint over the lens. `GlassMode.auto` uses the live shader backdrop on Impeller; on Skia, full refraction requires a `GlassBackdrop`, otherwise Glisse safely falls back to frost. Flutter 3.27+ enables Impeller by default on Android API 29+; this project requires Flutter 3.29+ through Glisse.
+Glisse is pinned to commit `eeb4a5c35b886802cfedbe4b55f5c279468bad7c` (0.6.0). The shader is preloaded with `GlassShaders.precache()` before the first Flutter frame. Child surfaces that sit on glass are transparent so they do not paint over the lens. Each selected glass control now declares a small local `GlassBackdrop` and uses `GlassMode.captured`; this supplies a deterministic backdrop for refraction on Skia as well as Impeller, without capturing the full screen. Flutter 3.29+ is required by the pinned Glisse package.
 
-The release version remains `1.0.6+8`.
+The project version for this update is `1.0.7+9`.
 
 No VPN engine implementation, protocol, connection state transition, native tunnel service, platform engine adapter, or backend endpoint is changed. `ConnectionStore` and `SettingsPersistence` are only extended with the appearance enum and its three UI preference values.

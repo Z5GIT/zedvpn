@@ -342,9 +342,50 @@ class _HomeScreenState extends State<HomeScreen> {
                     top: 0,
                     left: 0,
                     right: 0,
-                    child: HomeMapLayer(
-                      controller: _mapController,
-                      height: size.height * 0.56,
+                    child: ClipRRect(
+                      key: const ValueKey('look2-map-window'),
+                      borderRadius: BorderRadius.vertical(
+                        bottom: Radius.circular(28 * s),
+                      ),
+                      child: Stack(
+                        fit: StackFit.passthrough,
+                        children: [
+                          HomeMapLayer(
+                            controller: _mapController,
+                            height: size.height * 0.56,
+                          ),
+                          // Look 2 only: a restrained blue halo and a fine
+                          // lower edge make the map read as its own panel.
+                          // Look 1's composition is left untouched.
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: RadialGradient(
+                                    center: const Alignment(0, -0.35),
+                                    radius: 1.25,
+                                    colors: [
+                                      AethThemeSync.palette.accent
+                                          .withValues(alpha: 0.10),
+                                      Colors.transparent,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: 34 * s,
+                            right: 34 * s,
+                            bottom: 0,
+                            child: Container(
+                              height: 1,
+                              color: AethThemeSync.palette.accent
+                                  .withValues(alpha: 0.18),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 SafeArea(
