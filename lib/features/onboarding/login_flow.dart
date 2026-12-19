@@ -40,7 +40,7 @@ import '../../core/app_assets.dart';
 import '../../core/design_tokens.dart';
 import '../../core/motion.dart';
 import '../../l10n/app_strings.dart';
-import '../home/home_screen.dart';
+import '../home/platform_home_screen.dart';
 import 'login_steps.dart';
 import 'login_video.dart';
 
@@ -79,7 +79,7 @@ class _LoginFlowState extends State<LoginFlow> {
     Navigator.of(context).pushReplacement(
       aethPageRoute<void>(
         style: widget.store.effectiveMotionStyle(context),
-        builder: (_) => HomeScreen(store: widget.store),
+        builder: (_) => PlatformHomeScreen(store: widget.store),
       ),
     );
   }

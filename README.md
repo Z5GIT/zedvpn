@@ -14,7 +14,7 @@ This fork applies the Zed VPN visual identity (launcher icon, blue/gray brand ma
 
 [![Release](https://img.shields.io/github/v/release/Z5GIT/zedvpn?label=release)](https://github.com/Z5GIT/zedvpn/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Telegram](https://img.shields.io/badge/Telegram-@zedvpn_ir-26A5E4?logo=telegram)](https://t.me/zedvpn_ir)
+[![Telegram](https://img.shields.io/badge/Telegram-@Zed VPN-26A5E4?logo=telegram)](https://t.me/Zed VPN)
 
 [فارسی](#persian) · [English](#english) · [Русский](#russian) · [简体中文](#chinese) · [Türkmençe](#turkmen)
 
@@ -103,7 +103,7 @@ flutter analyze && flutter test
 
 توسعهٔ ایتن ادامه دارد و اندروید پلتفرم اصلی است؛ نسخهٔ ویندوز (x64 و ARM64) از ۱.۰.۵ ارائه می‌شود و هنوز **آزمایشی** است. پشتیبانی Lantern در نسخه‌های اندروید و ویندوز ارائه می‌شود. کیل‌سوئیچ در سطح سیستم‌عامل و پشتیبانی IPv6 در تونل اندروید هنوز کامل نشده‌اند. وضعیت جزئی قابلیت‌ها در [ماتریس امکانات](docs/FEATURE_MATRIX.md) ثبت شده است.
 
-برای گزارش مشکل، متن خطا و لاگ هسته (تنظیمات ← لاگ هسته) را در [کانال تلگرام](https://t.me/zedvpn_ir) ارسال کنید یا در [بخش Issues](https://github.com/Z5GIT/zedvpn/issues) یک گزارش ثبت کنید.
+برای گزارش مشکل، متن خطا و لاگ هسته (تنظیمات ← لاگ هسته) را در [کانال تلگرام](https://t.me/Zed VPN) ارسال کنید یا در [بخش Issues](https://github.com/Z5GIT/zedvpn/issues) یک گزارش ثبت کنید.
 
 ### سپاسگزاری
 
@@ -209,7 +209,7 @@ Current toolchain: Flutter 3.47.9, Android NDK r26d, JDK 17, Rust 1.99.1 with ca
 
 Zed VPN is under active development, with Android as the primary platform; the Windows version (x64 and ARM64) has been available since 1.0.5 and is still **experimental**. Lantern is available on Android and Windows. The OS-level kill switch and IPv6 support in the Android tunnel are not complete yet. See the [Feature Matrix](docs/FEATURE_MATRIX.md) for per-feature status.
 
-To report an issue, share the error text and core log (Settings → Core log) in the [Telegram channel](https://t.me/zedvpn_ir) or open an [issue](https://github.com/Z5GIT/zedvpn/issues).
+To report an issue, share the error text and core log (Settings → Core log) in the [Telegram channel](https://t.me/Zed VPN) or open an [issue](https://github.com/Z5GIT/zedvpn/issues).
 
 ### Acknowledgements
 
@@ -313,7 +313,7 @@ flutter analyze && flutter test
 
 Zed VPN продолжает активно развиваться; основная платформа — Android, а версия для Windows (x64 и ARM64) доступна начиная с 1.0.5 и пока остаётся **экспериментальной**. Lantern доступен в версиях для Android и Windows. Системный Kill Switch и поддержка IPv6 в Android-туннеле пока не завершены. Подробный статус функций см. в [матрице возможностей](docs/FEATURE_MATRIX.md).
 
-Чтобы сообщить об ошибке, отправьте текст ошибки и журнал ядра (Настройки → Core log) в [Telegram-канал](https://t.me/zedvpn_ir) или создайте [issue](https://github.com/Z5GIT/zedvpn/issues).
+Чтобы сообщить об ошибке, отправьте текст ошибки и журнал ядра (Настройки → Core log) в [Telegram-канал](https://t.me/Zed VPN) или создайте [issue](https://github.com/Z5GIT/zedvpn/issues).
 
 ### Благодарности
 
@@ -417,7 +417,7 @@ flutter analyze && flutter test
 
 Zed VPN 仍在积极开发中，以 Android 为主要平台；Windows 版本（x64 和 ARM64）自 1.0.5 起提供，目前仍为**实验性**。Lantern 功能在 Android 和 Windows 版本中均可使用。系统级 Kill Switch 和 Android 隧道中的 IPv6 支持尚未完成。各项功能的详细状态请参阅[功能矩阵](docs/FEATURE_MATRIX.md)。
 
-如需反馈问题，请将错误信息和核心日志（设置 → Core log）发送至 [Telegram 频道](https://t.me/zedvpn_ir)，或在 [Issues](https://github.com/Z5GIT/zedvpn/issues) 中提交问题。
+如需反馈问题，请将错误信息和核心日志（设置 → Core log）发送至 [Telegram 频道](https://t.me/Zed VPN)，或在 [Issues](https://github.com/Z5GIT/zedvpn/issues) 中提交问题。
 
 ### 致谢
 
@@ -521,7 +521,7 @@ Häzirki gurallar toplumy: Flutter 3.47.9, Android NDK r26d, JDK 17, cargo-ndk 4
 
 Zed VPN işjeň ösdürilýär; esasy platforma Android bolup durýar, Windows wersiýasy (x64 we ARM64) bolsa 1.0.5-den bäri elýeterli we henizem **synag** tapgyrynda. Lantern Android we Windows wersiýalarynda elýeterlidir. Operasion ulgam derejesindäki Kill Switch we Android tunelindäki IPv6 goldawy entek doly taýýar däl. Aýratyn mümkinçilikleriň ýagdaýyny [Mümkinçilikler matrisasyndan](docs/FEATURE_MATRIX.md) görüň.
 
-Meseläni habar bermek üçin ýalňyşlygyň tekstini we ýadro žurnalyny (Sazlamalar → Core log) [Telegram kanalyna](https://t.me/zedvpn_ir) iberiň ýa-da [Issues](https://github.com/Z5GIT/zedvpn/issues) bölüminde habar açyň.
+Meseläni habar bermek üçin ýalňyşlygyň tekstini we ýadro žurnalyny (Sazlamalar → Core log) [Telegram kanalyna](https://t.me/Zed VPN) iberiň ýa-da [Issues](https://github.com/Z5GIT/zedvpn/issues) bölüminde habar açyň.
 
 ### Minnetdarlyk
 

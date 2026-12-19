@@ -212,11 +212,11 @@ build_flatpak() {
   local stage="$WORK/flatpak-stage" repo="$WORK/flatpak-repo" build="$WORK/flatpak-build"
   rm -rf "$stage" "$repo" "$build"
   mkdir -p "$stage"
-  cp "$PKGROOT/flatpak/com.zedvpn.app.yml" "$stage/"
-  cp "$PKGROOT/flatpak/com.zedvpn.app.metainfo.xml" "$stage/"
+  cp "$PKGROOT/flatpak/com.z5git.ZedVpn.yml" "$stage/"
+  cp "$PKGROOT/flatpak/com.z5git.ZedVpn.metainfo.xml" "$stage/"
   cp "$PKGROOT/shared/com.zedvpn.app.desktop" "$stage/"
   sed "s/__RELEASE_DATE__/$(date -u +%F)/" \
-    "$PKGROOT/flatpak/com.zedvpn.app.metainfo.xml" > "$stage/com.zedvpn.app.metainfo.xml"
+    "$PKGROOT/flatpak/com.z5git.ZedVpn.metainfo.xml" > "$stage/com.z5git.ZedVpn.metainfo.xml"
   # the manifest consumes ONE archive source: the bundle CONTENTS plus the
   # hicolor icon set under hicolor/ (the r101 lesson: flatpak-builder
   # 1.4.2's `type: dir` source did not land where the build-commands
@@ -231,34 +231,34 @@ build_flatpak() {
   flatpak --user remote-add --if-not-exists flathub \
     https://flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
   flatpak-builder --user --install-deps-from=flathub --force-clean \
-    --repo="$repo" "$build" "$stage/com.zedvpn.app.yml" \
+    --repo="$repo" "$build" "$stage/com.z5git.ZedVpn.yml" \
     > "$WORK/flatpak-builder.log" 2>&1 \
     || { tail -60 "$WORK/flatpak-builder.log"; die "flatpak-builder failed"; }
   local out="$OUT/zedvpn-$VERSION-x86_64.flatpak"
   # --runtime-repo: users without flathub preconfigured still resolve the
   # org.gnome.Platform 51 runtime when installing the bundle
   flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-    "$repo" "$out" com.zedvpn.app \
+    "$repo" "$out" com.z5git.ZedVpn \
     > "$WORK/flatpak-bundle.log" 2>&1 \
     || { tail -20 "$WORK/flatpak-bundle.log"; die "flatpak build-bundle failed"; }
   [ -s "$out" ] || die "the flatpak bundle was not produced"
   log "built $(basename "$out") ($(du -h "$out" | cut -f1))"
   if [ "$FLATPAK_SMOKE" -eq 1 ]; then
     flatpak --user install --noninteractive --or-update \
-      "$repo" com.zedvpn.app >/dev/null 2>&1 \
+      "$repo" com.z5git.ZedVpn >/dev/null 2>&1 \
       || die "flatpak smoke: install from the local repo failed"
-    flatpak run --command=sh com.zedvpn.app -c \
+    flatpak run --command=sh com.z5git.ZedVpn -c \
       'test -x /app/bin/zedvpn && test -f /app/bin/lib/libaether.so && test -f /app/bin/lib/libzeptun.so' \
       || die "flatpak smoke: /app/bin layout incomplete inside the sandbox"
     # the bridge binaries must exist INSIDE the sandbox (the gate)
-    flatpak run --command=sh com.zedvpn.app -c \
+    flatpak run --command=sh com.z5git.ZedVpn -c \
       'test -x /usr/bin/flatpak-spawn && test -x /usr/bin/gsettings' \
       || die "flatpak smoke: flatpak-spawn/gsettings missing from the runtime"
     # v1.0.2 — the gsettings host bridge must be IN the binary: the v1.0.1
     # release shipped a companion whose in-sandbox gsettings writes silently
     # vanished (flatpak's dconf filtering), and the binary-presence gate
     # above could not see it. The bridge string is the compiled-in proof.
-    flatpak run --command=sh com.zedvpn.app -c \
+    flatpak run --command=sh com.z5git.ZedVpn -c \
       'grep -aq "flatpak-spawn --host --clear-env" /app/bin/zedvpn' \
       || die "flatpak smoke: the gsettings host bridge is missing from the zedvpn binary"
     # the manifest must NOT carry the v1.0.1 dconf trio (it never routed the
@@ -267,7 +267,7 @@ build_flatpak() {
     # header documents the dropped trio with the literal grant names, and a
     # bare grep over the whole file false-positived the run. Only ACTIVE
     # manifest lines count; all three trio members are checked.
-    if sed -e '/^[[:space:]]*#/d' "$stage/com.zedvpn.app.yml" \
+    if sed -e '/^[[:space:]]*#/d' "$stage/com.z5git.ZedVpn.yml" \
          | grep -Eq 'talk-name=ca\.desrt\.dconf|xdg-run/dconf|DCONF_USER_CONFIG_DIR'; then
       die "flatpak smoke: the v1.0.1 dconf trio is back in the manifest"
     fi
@@ -275,7 +275,7 @@ build_flatpak() {
     # D-Bus name); CI has none — attempt under dbus-run-session as a
     # REPORT-ONLY probe so an artificial session never blocks the release
     if command -v dbus-run-session >/dev/null 2>&1; then
-      if dbus-run-session -- flatpak run --command=sh com.zedvpn.app \
+      if dbus-run-session -- flatpak run --command=sh com.z5git.ZedVpn \
            -c 'flatpak-spawn --host true' >/dev/null 2>&1; then
         log "flatpak smoke: flatpak-spawn --host reached the host under dbus-run-session (bonus proof)"
       else

@@ -647,7 +647,7 @@ garbage line
       final kt = File('android/app/src/main/kotlin/com/zedvpn/app/update/UpdateChannel.kt')
           .readAsStringSync();
       expect(kt, contains('"$pinnedReleaseSignerSha256"'));
-      expect(pinnedReleaseSignerSha256, startsWith('63:5B:71:80'));
+      expect(pinnedReleaseSignerSha256, startsWith('2E:69:DC:89'));
       expect(pinnedReleaseSignerSha256, endsWith('AD:A7:07'));
       expect(normalizeCertDigest(pinnedReleaseSignerSha256).length, 64);
     });

@@ -45,7 +45,7 @@ sudo zypper install ./zedvpn-1.0.2-1.x86_64.rpm  # اوپن‌سوزه
 
 ```bash
 flatpak install ./zedvpn-1.0.2-x86_64.flatpak
-flatpak run com.zedvpn.app
+flatpak run com.z5git.ZedVpn
 ```
 
 اگر ران‌تایم GNOME 51 ندارید، فلت‌پک خودش آن را از Flathub می‌گیرد.

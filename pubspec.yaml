@@ -3,7 +3,7 @@ description: >-
   Zed VPN — cross-platform VPN client. Flutter UI layer; network engines are
   Aether (Rust, WARP client) and zeptun (Zig, userspace TUN router).
 publish_to: none
-version: 1.0.8+10
+version: 1.0.9+11
 
 environment:
   sdk: ^3.13.0
@@ -80,6 +80,10 @@ flutter:
           weight: 800
 
   assets:
+    # Android Look 2 React shell. The source project lives in /web; this
+    # bundled directory is the APK runtime entrypoint and is replaced by
+    # `npm run build` from /web when creating an offline production bundle.
+    - assets/web/
     # r31 (Windows MAX_PATH): EVERY bundled asset lives under assets/ with a
     # short ASCII path — Flutter percent-encodes non-ASCII asset names in
     # flutter_assets, and the owner's Persian names reached ~280-char paths

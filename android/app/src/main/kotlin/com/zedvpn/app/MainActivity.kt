@@ -297,6 +297,30 @@ class MainActivity : FlutterActivity() {
             "zedvpn/engine",
         )
         EngineBridge.channel = channel
+
+        // Android Home Look 2: one native WebView hosts the local React
+        // shell; Glisse is loaded as the pinned npm module. All app actions
+        // still return to the existing Dart ConnectionStore.
+        val glisseHomeChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "zedvpn/glisse_home",
+        )
+        val glisseHomeFactory = GlisseHomeViewFactory(this, glisseHomeChannel)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "zedvpn/glisse_home",
+            glisseHomeFactory,
+        )
+        glisseHomeChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "update" -> {
+                    val state = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    glisseHomeFactory.update(state)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
         // Family Shield (phase 2): the admin / status API. Native is the
         // source of truth; Flutter only calls in (no UI in this phase).
         com.zedvpn.app.shield.ShieldChannel.register(
