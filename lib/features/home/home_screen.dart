@@ -67,6 +67,7 @@ import 'package:flutter/services.dart';
 import '../../connection/connection_state.dart';
 import '../../connection/connection_store.dart';
 import '../../core/app_assets.dart';
+import '../../core/app_theme.dart';
 import '../../core/design_tokens.dart';
 import '../../core/fx/github_spark.dart';
 import '../../core/fx/hero_bob.dart';
