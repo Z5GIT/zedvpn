@@ -13,7 +13,7 @@
 # taken from the workspace or from any non-GitHub source.
 #
 # Pins and gates mirror android-release-arm64.yml exactly:
-#   * arm64-v8a only, versionCode 2011 (1.0.9+11, split-per-abi arm64),
+#   * arm64-v8a only, versionCode 2012 (1.0.10+12, split-per-abi arm64),
 #     applicationId com.zedvpn.app
 #   * signer must equal RELEASE_CERT_SHA256 (rotation #2 key), not debug,
 #     not the compromised key, exactly one signer
@@ -59,8 +59,8 @@ env:
   ABI: arm64-v8a
   OLD_COMPROMISED_CERT_SHA256: ebf39c82fd46d5a44691aa08ce9a3ab6906874ae9d54d6e43064756f386d1c79
   RELEASE_CERT_SHA256: 635b718033384b72285a86828bb30f3fc07cce446ceddab54e4ac7ad2e6278f1
-  INSTALLED_VERSION_CODE: "2010"
-  RELEASE_TAG: "v1.0.9-zedvpn"
+  INSTALLED_VERSION_CODE: "2011"
+  RELEASE_TAG: "v1.0.10-zedvpn"
 
 jobs:
   apk:
@@ -294,7 +294,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" "${files[@]}" -R "$GITHUB_REPOSITORY" \
               --title "Zed VPN ${EXP_NAME} (arm64-v8a, release-signed)" \
-              --notes "Release-signed arm64-v8a APK built entirely in GitHub Actions (run ${{ github.run_id }}) from the v1.0.9 source bundle (Android Hybrid Glisse).
+              --notes "Release-signed arm64-v8a APK built entirely in GitHub Actions (run ${{ github.run_id }}) from the v1.0.10 source bundle (Look2 Original Flutter).
 
           - Application id: com.zedvpn.app — versionName ${EXP_NAME}, versionCode ${EXP_CODE}
           - ABI: arm64-v8a only

@@ -17,7 +17,7 @@ import 'core/design_tokens.dart';
 import 'core/desktop_frame.dart';
 import 'core/fx/theme_reveal.dart';
 import 'core/motion.dart';
-import 'features/home/platform_home_screen.dart';
+import 'features/home/home_screen.dart';
 import 'features/settings/updates_page.dart';
 import 'features/onboarding/login_flow.dart';
 import 'features/shared/splash_gate.dart';
@@ -419,7 +419,7 @@ class _ZedVpnAppState extends State<ZedVpnApp>
             // under a night/auto pick — see SplashGate.
             store: widget.store,
             child: widget.store.onboardingComplete
-                ? PlatformHomeScreen(store: widget.store)
+                ? HomeScreen(store: widget.store)
                 : LoginFlow(store: widget.store),
           ),
         );

@@ -32,7 +32,6 @@ import '../../../core/app_assets.dart';
 import '../../../core/design_tokens.dart';
 import '../../../core/motion.dart';
 import '../../../core/motion_widgets.dart';
-import '../../../core/zed_glass_surface.dart';
 import '../../../l10n/app_strings.dart';
 import '../../shared/circle_selector.dart';
 import '../../shared/hyper_text.dart';
@@ -55,9 +54,6 @@ class BottomPanel extends StatelessWidget {
     required this.onDisconnect,
     this.state,
     this.protocolCycleMode = false,
-    this.glassEnabled = false,
-    this.glassRefraction = 45,
-    this.glassAnimationsEnabled = true,
   });
 
   final bool connected;
@@ -66,9 +62,6 @@ class BottomPanel extends StatelessWidget {
   /// Round 26 — the «Button» protocol picker style: the card advances to
   /// the next protocol on tap (see [ProtocolCard.cycleMode]).
   final bool protocolCycleMode;
-  final bool glassEnabled;
-  final int glassRefraction;
-  final bool glassAnimationsEnabled;
 
   /// v1.0.2 — the REAL VPN state, threaded to [FabColumn]'s three-slot
   /// ride (top = connected, middle = walking, bottom = rest). Optional:
@@ -108,9 +101,6 @@ class BottomPanel extends StatelessWidget {
           onTap: onProtocolCardTap,
           cycleMode: protocolCycleMode,
           style: style,
-          glassEnabled: glassEnabled,
-          glassRefraction: glassRefraction,
-          glassAnimationsEnabled: glassAnimationsEnabled,
         ),
       );
     }
@@ -129,9 +119,6 @@ class BottomPanel extends StatelessWidget {
               upBytes: upBytes,
               onProtocolCardTap: onProtocolCardTap,
               protocolCycleMode: protocolCycleMode,
-              glassEnabled: glassEnabled,
-              glassRefraction: glassRefraction,
-              glassAnimationsEnabled: glassAnimationsEnabled,
             ),
           ),
           SizedBox(width: 7 * s),
@@ -433,9 +420,6 @@ class _CardsColumn extends StatelessWidget {
     required this.upBytes,
     required this.onProtocolCardTap,
     this.protocolCycleMode = false,
-    required this.glassEnabled,
-    required this.glassRefraction,
-    required this.glassAnimationsEnabled,
   });
 
   final bool connected;
@@ -449,9 +433,6 @@ class _CardsColumn extends StatelessWidget {
   final int upBytes;
   final VoidCallback onProtocolCardTap;
   final bool protocolCycleMode;
-  final bool glassEnabled;
-  final int glassRefraction;
-  final bool glassAnimationsEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -465,9 +446,6 @@ class _CardsColumn extends StatelessWidget {
           onTap: onProtocolCardTap,
           cycleMode: protocolCycleMode,
           style: style,
-          glassEnabled: glassEnabled,
-          glassRefraction: glassRefraction,
-          glassAnimationsEnabled: glassAnimationsEnabled,
         ),
         SizedBox(height: 8 * s),
         Row(
@@ -520,9 +498,6 @@ class ProtocolCard extends StatelessWidget {
     required this.onTap,
     this.cycleMode = false,
     this.style = MotionStyle.standard,
-    this.glassEnabled = false,
-    this.glassRefraction = 45,
-    this.glassAnimationsEnabled = true,
   });
 
   final ProtocolId protocol;
@@ -540,9 +515,6 @@ class ProtocolCard extends StatelessWidget {
 
   /// The ambient motion style (the swap's tempo and its OFF clamp).
   final MotionStyle style;
-  final bool glassEnabled;
-  final int glassRefraction;
-  final bool glassAnimationsEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -564,14 +536,8 @@ class ProtocolCard extends StatelessWidget {
         child: Container(
           height: AethGeometry.protocolCardHeight * s,
           decoration: BoxDecoration(
-            color: glassEnabled ? Colors.transparent : AethColors.cardDark,
+            color: AethColors.cardDark,
             borderRadius: BorderRadius.circular(AethRadius.protocolCard * s),
-            border: glassEnabled
-                ? Border.all(
-                    color: AethColors.hairline.withValues(alpha: 0.9),
-                    width: 0.85,
-                  )
-                : null,
           ),
           padding: EdgeInsets.symmetric(horizontal: 14 * s),
           child: Row(
@@ -638,13 +604,7 @@ class ProtocolCard extends StatelessWidget {
         child: card,
       );
     }
-    return ZedGlassSurface(
-      enabled: glassEnabled,
-      refraction: glassRefraction,
-      animate: glassAnimationsEnabled,
-      radius: AethRadius.protocolCard * s,
-      child: card,
-    );
+    return card;
   }
 }
 

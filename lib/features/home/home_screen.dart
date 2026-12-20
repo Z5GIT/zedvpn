@@ -342,9 +342,49 @@ class _HomeScreenState extends State<HomeScreen> {
                     top: 0,
                     left: 0,
                     right: 0,
-                    child: HomeMapLayer(
-                      controller: _mapController,
-                      height: size.height * 0.56,
+                    child: ClipRRect(
+                      key: const ValueKey('look2-map-window'),
+                      borderRadius: BorderRadius.vertical(
+                        bottom: Radius.circular(28 * s),
+                      ),
+                      child: RepaintBoundary(
+                        child: Stack(
+                          fit: StackFit.passthrough,
+                          children: [
+                            HomeMapLayer(
+                              controller: _mapController,
+                              height: size.height * 0.56,
+                            ),
+                            // A restrained accent wash gives Look 2 a little
+                            // more depth without replacing its original map.
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: RadialGradient(
+                                      center: const Alignment(0, -0.35),
+                                      radius: 1.25,
+                                      colors: [
+                                        AethColors.accent.withValues(alpha: 0.10),
+                                        Colors.transparent,
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              left: 34 * s,
+                              right: 34 * s,
+                              bottom: 0,
+                              child: Container(
+                                height: 1,
+                                color: AethColors.accent.withValues(alpha: 0.18),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 SafeArea(
@@ -430,9 +470,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             protocolCycleMode: _protocolCycleMode,
                             onConnect: _toggleConnection,
                             onDisconnect: _toggleConnection,
-                            glassEnabled: store.surfaceTheme == SurfaceTheme.glass,
-                            glassRefraction: store.glassRefraction,
-                            glassAnimationsEnabled: store.glassAnimationsEnabled && store.animationsEnabled,
                           ),
                         ),
                         SizedBox(height: AethGeometry.gapPanelToBottom * s),
@@ -466,17 +503,19 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                         SizedBox(height: AethGeometry.gapHeroToPanel * s),
-                        _LookTwoSheet(
-                          store: store,
-                          style: style,
-                          strings: strings,
-                          s: s,
-                          connected: connected,
-                          locationHeader: locationHeader,
-                          protocolLabel: protocolLabel(strings, showScan),
-                          onProtocolCardTap: _onProtocolCardTap,
-                          protocolCycleMode: _protocolCycleMode,
-                          onSpeedTap: () => _openSpeedTest(context),
+                        RepaintBoundary(
+                          child: _LookTwoSheet(
+                            store: store,
+                            style: style,
+                            strings: strings,
+                            s: s,
+                            connected: connected,
+                            locationHeader: locationHeader,
+                            protocolLabel: protocolLabel(strings, showScan),
+                            onProtocolCardTap: _onProtocolCardTap,
+                            protocolCycleMode: _protocolCycleMode,
+                            onSpeedTap: () => _openSpeedTest(context),
+                          ),
                         ),
                       ],
                     ],
@@ -607,7 +646,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       connected: connected,
                       style: style,
                       sparking: walking,
-                      noirTheme: store.surfaceTheme == SurfaceTheme.noir,
                     ),
                   ),
                 )
@@ -960,9 +998,6 @@ class _LookTwoSheet extends StatelessWidget {
                 protocolCycleMode: protocolCycleMode,
                 onConnect: () {},
                 onDisconnect: () {},
-                glassEnabled: store.surfaceTheme == SurfaceTheme.glass,
-                glassRefraction: store.glassRefraction,
-                glassAnimationsEnabled: store.glassAnimationsEnabled && store.animationsEnabled,
               ),
             ),
             // The design's full bottom margin (see the class doc).
